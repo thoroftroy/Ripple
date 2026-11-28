@@ -1,5 +1,9 @@
 # Ripple changelog
 
+## v0.7.4
+
+- Rows that scroll sideways (chips, filters, tabs) now fade at the edge where there is more, show a small arrow you can tap, and nudge once when first shown, so it is clear there is more to scroll to
+
 ## v0.7.3
 
 - Wake sends its wake-up call three times, a moment apart, instead of once. A computer asleep on Wi-Fi only listens now and then, so a single call was easy to miss. (Your computer's Wi-Fi card is set to wake on these calls; waking works best when the computer is asleep, not shut down)

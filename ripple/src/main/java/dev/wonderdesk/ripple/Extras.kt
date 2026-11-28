@@ -60,7 +60,7 @@ fun RippleSettings() {
     }
     Panel(title = "Terminal") {
         ListRow("Colours", subtitle = if (scheme == "auto") "Match my look" else Schemes.all[scheme]?.label, icon = WonderIcons.Palette)
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.scrollRow().padding(horizontal = 12.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Chip("Match my look", scheme == "auto", { scheme = "auto"; Store.setScheme(context, "auto") })
             Schemes.all.forEach { (k, s) -> Chip(s.label, scheme == k, { scheme = k; Store.setScheme(context, k) }) }
         }

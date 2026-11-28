@@ -342,7 +342,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             }
             // Session tabs.
             if (showTabs) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().scrollRow().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Chip("Monitor", showMonitor, { showMonitor = true }, WonderIcons.Speed)
                     Spacer(Modifier.width(4.dp))
                     sessions.forEach { s ->
@@ -506,7 +506,7 @@ fun NewSessionDialog(link: Link, currentCwd: String?, onDismiss: () -> Unit, onS
                 Field(folder, { folder = it }, "Folder")
                 val home = link.computer.home
                 val chips = (listOfNotNull(currentCwd) + recents + listOf(home)).distinct().take(6)
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     chips.forEach { f -> Chip(f.replaceFirst(home, "~").ifBlank { "/" }, f == folder, { folder = f }, WonderIcons.Folder) }
                 }
                 Field(command, { command = it }, "Run (optional)", supporting = "Leave empty for a shell. A command runs in its own session, which ends when it exits.")

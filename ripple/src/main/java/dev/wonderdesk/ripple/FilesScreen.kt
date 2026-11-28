@@ -156,7 +156,7 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
     ) {
         Column(Modifier.fillMaxSize()) {
             // Places
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth().scrollRow().padding(horizontal = 12.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Chip("Home", path == home, { go(home) }, WonderIcons.Home)
                 if (link.computer.sharedDir.isNotBlank()) Chip("Ripple folder", path == link.computer.sharedDir, { go(link.computer.sharedDir) }, WonderIcons.FolderOpen)
                 link.sessions.value.map { it.cwd }.filter { it.isNotBlank() && it != home }.distinct().take(5).forEach { d ->

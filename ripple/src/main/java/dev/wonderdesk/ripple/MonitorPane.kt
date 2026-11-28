@@ -176,7 +176,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
                                 if (i < ordered.lastIndex) Box(Modifier.fillMaxWidth().height(1.dp).background(p.separator))
                             }
                         }
-                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (claudeSessions.isNotEmpty() && claudeSessions.size < sessions.size) Chip("Just Claude", selected == claudeSessions.map { it.id }.toSet(), { selected = claudeSessions.map { it.id }.toSet() })
                             Chip("All", selected.size == sessions.size, { selected = sessions.map { it.id }.toSet() })
                             Chip("None", selected.isEmpty(), { selected = emptySet() })
@@ -314,7 +314,7 @@ private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, 
         if (status == "countdown" && remaining != null)
             LinearProgressIndicator(progress = { (remaining / 30f).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)), color = Color(0xFFE8831E), trackColor = p.panelBorder)
         // Each session and what Ripple thinks it is doing.
-        if (subjects.length() > 0) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (subjects.length() > 0) Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (i in 0 until subjects.length()) {
                 val s = subjects.optJSONObject(i) ?: continue
                 val st = s.optString("status")

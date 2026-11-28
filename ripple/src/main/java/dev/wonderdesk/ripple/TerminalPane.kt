@@ -1,5 +1,6 @@
 package dev.wonderdesk.ripple
 
+import dev.wonderdesk.shared.scrollRow
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -265,7 +266,7 @@ fun ExtraKeys(view: () -> TerminalView?, mods: Modifiers, onPaste: () -> Unit, o
         }
     }
     Row(
-        Modifier.fillMaxWidth().background(Brush.verticalGradient(p.toolbar)).horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+        Modifier.fillMaxWidth().background(Brush.verticalGradient(p.toolbar)).scrollRow().padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Key("Esc") { send(KeyEvent.KEYCODE_ESCAPE) }
