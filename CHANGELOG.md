@@ -1,5 +1,9 @@
 # Ripple changelog
 
+## v0.7.6
+
+- Fixed the thin bright horizontal lines across the moving background: the strips of light were drawn overlapping by a pixel, so every strip edge showed. They now meet exactly and fade smoothly
+
 ## v0.7.5
 
 - Fixed: away from home (on a mobile hotspot or another Wi-Fi) the phone could say the computer was off or asleep when it was not. Cause: the computer heard the phone's knock only when its connection to the doorbell relay restarted, so it answered up to five minutes late, long after the phone gave up. The computer now also checks the doorbell every 6 seconds and restarts a quiet connection after 90 seconds. It answered a knock in 2 seconds in the test. This needs Ripple for Linux 0.1.30 on the computer (Ripple updates it itself, or run ripple update)

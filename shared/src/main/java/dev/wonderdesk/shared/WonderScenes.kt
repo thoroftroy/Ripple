@@ -299,10 +299,16 @@ class KitAquaScene(w: Int, h: Int) : KitScene(w, h, 3) {
             mat.reset(); mat.setScale(sc, sc); mat.postTranslate(time * m * (if (layer == 0) .012f else -.016f), time * m * (if (layer == 0) .008f else .01f))
             val sh = if (layer == 0) causticA else causticB
             sh.setLocalMatrix(mat); causticPaint.shader = sh
-            val bands = 16
+            // Stacked strips fading downwards. They must meet exactly on whole pixels: overlapping them even by one pixel draws that
+            // row twice and shows as a bright horizontal line at every strip edge. Many thin strips also keep the fade smooth.
+            val bands = 40
+            var top = 0f
             for (i in 0 until bands) {
-                val f = i / bands.toFloat(); causticPaint.alpha = (74f * causticStrength * (1f - f) * (1f - f) * (if (layer == 0) 1f else .75f)).toInt().coerceIn(0, 255)
-                c.drawRect(0f, reach * f, w.toFloat(), reach * (i + 1) / bands + 1f, causticPaint)
+                val bottom = kotlin.math.round(reach * (i + 1) / bands)
+                if (bottom <= top) continue
+                val f = (i + .5f) / bands; causticPaint.alpha = (74f * causticStrength * (1f - f) * (1f - f) * (if (layer == 0) 1f else .75f)).toInt().coerceIn(0, 255)
+                if (causticPaint.alpha > 0) c.drawRect(0f, top, w.toFloat(), bottom, causticPaint)
+                top = bottom
             }
         }
         causticPaint.shader = null
