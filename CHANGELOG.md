@@ -1,5 +1,10 @@
 # Ripple changelog
 
+## v0.7.5
+
+- Fixed: away from home (on a mobile hotspot or another Wi-Fi) the phone could say the computer was off or asleep when it was not. Cause: the computer heard the phone's knock only when its connection to the doorbell relay restarted, so it answered up to five minutes late, long after the phone gave up. The computer now also checks the doorbell every 6 seconds and restarts a quiet connection after 90 seconds. It answered a knock in 2 seconds in the test. This needs Ripple for Linux 0.1.30 on the computer (Ripple updates it itself, or run ripple update)
+- Much less battery wasted when the computer can't be reached: Ripple tried again every minute or so for ever. It now backs off: half a minute, then two minutes, then fifteen (thirty with the screen off). Opening Ripple, turning the screen on or changing networks still retries at once
+
 ## v0.7.4
 
 - Rows that scroll sideways (chips, filters, tabs) now fade at the edge where there is more, show a small arrow you can tap, and nudge once when first shown, so it is clear there is more to scroll to

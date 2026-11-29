@@ -149,12 +149,14 @@ class Link(var computer: Computer) {
             val h = try {
                 Native.connect(computer.json.toString()) { s -> state.value = LinkState.Connecting(s, attempt) }
             } catch (e: RuntimeException) {
-                // Each try searches the local network, punches through routers and rings the doorbell, so with the screen off
-                // (nobody waiting) it tries every five minutes instead of every half minute. A network change still retries at once.
-                val cap = if (screenOn()) 30 else 300
+                // Each try searches the local network, punches through routers and rings the doorbell, so a computer that stays
+                // unreachable is tried less and less often: half a minute at first, then a few minutes, then every fifteen
+                // (every thirty with the screen off). Opening Ripple, the screen coming on or a network change still retries at once.
+                val screen = screenOn()
+                val cap = when { attempt <= 3 -> if (screen) 30 else 300; attempt <= 8 -> if (screen) 120 else 600; else -> if (screen) 900 else 1800 }
                 val wait = minOf(cap, 2 shl minOf(attempt, 8)).toLong()
                 state.value = LinkState.Offline(e.message ?: "Couldn't connect", System.currentTimeMillis() + wait * 1000)
-                kotlinx.coroutines.withTimeoutOrNull(wait * 1000) { wake.receive() }
+                if (kotlinx.coroutines.withTimeoutOrNull(wait * 1000) { wake.receive() } != null) attempt = 0
                 continue
             }
             handle = h

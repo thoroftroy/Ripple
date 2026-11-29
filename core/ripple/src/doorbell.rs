@@ -121,8 +121,9 @@ impl DoorbellInfo {
         let mut backoff = 2u64;
         while !stop.load(Ordering::Relaxed) {
             let agent: ureq::Agent = ureq::Agent::config_builder()
-                // ntfy sends a keepalive every 45 s; reconnecting every few minutes also notices dead links.
-                .timeout_global(Some(Duration::from_secs(300)))
+                // ntfy sends a keepalive every 45 s; reconnecting every 90 s notices a stream that went quiet (a router that drops idle
+                // connections without telling anyone), and the replay from `since` hands over what it missed.
+                .timeout_global(Some(Duration::from_secs(90)))
                 .build()
                 .into();
             match agent.get(&format!("{}/json?since={since}", self.url())).call() {

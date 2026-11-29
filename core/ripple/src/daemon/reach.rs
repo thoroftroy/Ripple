@@ -126,6 +126,26 @@ pub fn restart_doorbell(d: Arc<Daemon>) {
     let stop = Arc::new(AtomicBool::new(false));
     *DOORBELL_STOP.lock().unwrap() = Some(stop.clone());
     let rt = tokio::runtime::Handle::current();
+    // A second, independent way to hear knocks: ask the relay for recent messages every few seconds. The live stream is quicker
+    // when it works, but a stream that a router silently stalled delivers nothing until it is reconnected, and a knock only
+    // waits about twenty seconds for its answer. Hearing a knock twice is harmless (answers are per knock, once).
+    {
+        let (d, bell, stop, rt) = (d.clone(), bell.clone(), stop.clone(), rt.clone());
+        std::thread::spawn(move || {
+            let mut since = crate::util::now_secs();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(6));
+                let from = since.saturating_sub(8);
+                since = crate::util::now_secs();
+                if let Ok(msgs) = bell.poll(from) {
+                    for msg in msgs {
+                        let d = d.clone();
+                        rt.spawn(async move { on_knock(d, msg).await });
+                    }
+                }
+            }
+        });
+    }
     std::thread::spawn(move || {
         let d2 = d.clone();
         bell.listen(
