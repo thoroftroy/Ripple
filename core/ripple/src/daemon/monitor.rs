@@ -93,6 +93,38 @@ struct Watched {
     limit: Option<ClaudeState>,
     done: bool,
     label: String,
+    // Used by the "send words" action only.
+    nudges: u32,
+    sig: String,
+    awaiting: Option<Instant>,
+    stalls: u32,
+    unknown_since: Option<Instant>,
+    base_phrase: usize,
+    dead: bool,
+}
+
+impl Watched {
+    fn new(session: Arc<Session>) -> Self {
+        Watched { session, busy: false, ready_since: None, limit: None, done: false, label: "Starting".into(),
+            nudges: 0, sig: String::new(), awaiting: None, stalls: 0, unknown_since: None, base_phrase: 0, dead: false }
+    }
+}
+
+pub const DEFAULT_NUDGE: &str = "You stopped, but I'm not here to check and this is not finished. Go back over my original request line by line, find anything that is missing, half done or sloppy, and fix it. Test it properly, polish it until it is excellent, and do not cut corners or be lazy. Keep working on your own until it is truly complete.";
+
+/// The text on the line where the user types, so typing by a person is noticed.
+fn prompt_sig(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(14)..].iter().rev()
+        .find(|l| l.trim_start().starts_with('❯')).map(|l| l.trim().to_string()).unwrap_or_default()
+}
+
+fn squash(text: &str) -> String {
+    text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn count_phrase(text: &str, phrase: &str) -> usize {
+    if phrase.is_empty() { 0 } else { squash(text).matches(phrase).count() }
 }
 
 impl Monitors {
@@ -110,6 +142,27 @@ impl Monitors {
             Some(_) => json!({"error": "This monitor is no longer active"}),
             None => json!({"error": "Monitor not found"}),
         }
+    }
+
+    /// Change a running "send words" monitor: its words, how many times, or pause it.
+    pub fn edit(&self, req: &Value) -> Value {
+        let id = req["id"].as_u64().unwrap_or(0);
+        let mut items = self.items.lock().unwrap();
+        let Some(item) = items.get_mut(&id) else { return json!({"error": "Monitor not found"}) };
+        if item["status"] != "watching" || item["action"] != "nudge" {
+            return json!({"error": "Only an active send-words monitor can be changed"});
+        }
+        if let Some(m) = req["message"].as_str() {
+            let m = m.trim();
+            item["message"] = json!(if m.is_empty() { DEFAULT_NUDGE.to_string() } else { m.chars().take(8000).collect() });
+        }
+        if let Some(n) = req["max_nudges"].as_u64() { item["max_nudges"] = json!(n.clamp(1, 500)); }
+        if let Some(b) = req["paused"].as_bool() { item["paused"] = json!(b); }
+        if req["send_now"].as_bool() == Some(true) { item["send_now"] = json!(true); }
+        if let Some(h) = req["until_hours"].as_f64() {
+            item["until"] = if h > 0.0 { json!(crate::util::now_secs() + (h.clamp(0.0, 168.0) * 3600.0) as u64) } else { Value::Null };
+        }
+        json!({"ok": true})
     }
 
     fn update(&self, id: u64, status: &str, subjects: &[Watched], remaining: Option<u64>) -> bool {
@@ -130,10 +183,13 @@ impl Monitors {
         let condition = req["condition"].as_str().unwrap_or("");
         let command = req["command"].as_str().unwrap_or("").trim();
         if !matches!(mode, "claude" | "exit_success")
-            || !matches!(action, "notify" | "sleep" | "command")
+            || !matches!(action, "notify" | "sleep" | "command" | "nudge")
             || !matches!(condition, "any" | "all")
         {
             return json!({"error": "Invalid monitor settings"});
+        }
+        if action == "nudge" && mode != "claude" {
+            return json!({"error": "Sending words only works while watching Claude"});
         }
         if action == "command" && (command.is_empty() || command.len() > 16384 || command.contains('\0')) {
             return json!({"error": "Enter a command to run"});
@@ -162,7 +218,7 @@ impl Monitors {
                 Err(error) => return json!({"error": error.to_string()}),
             };
             started_session = Some(session.id);
-            subjects.push(Watched { session, busy: false, ready_since: None, limit: None, done: false, label: "Starting".into() });
+            subjects.push(Watched::new(session));
         }
         for id in ids {
             let Some(id) = id.as_u64().and_then(|n| u32::try_from(n).ok()) else { return json!({"error": "Invalid session id"}) };
@@ -171,13 +227,33 @@ impl Monitors {
             if mode == "exit_success" && session.command.is_none() {
                 return json!({"error": "Exit status is only available for a session started with a command. Start a new session with its Run field."});
             }
-            subjects.push(Watched { session, busy: false, ready_since: None, limit: None, done: false, label: "Starting".into() });
+            subjects.push(Watched::new(session));
         }
         let id = d.monitors.next.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut items = d.monitors.items.lock().unwrap();
-            items.insert(id, json!({"id": id, "mode": mode, "condition": condition, "action": action,
-                "status": "watching", "sessions": [], "created": crate::util::now_secs()}));
+            let mut item = json!({"id": id, "mode": mode, "condition": condition, "action": action,
+                "status": "watching", "sessions": [], "created": crate::util::now_secs()});
+            if action == "nudge" {
+                let message = req["message"].as_str().unwrap_or("").trim();
+                let message = if message.is_empty() { DEFAULT_NUDGE } else { message };
+                let max = req["max_nudges"].as_u64().unwrap_or(20).clamp(1, 500);
+                let hours = req["until_hours"].as_f64().unwrap_or(0.0).clamp(0.0, 168.0);
+                let phrase = squash(req["finish_phrase"].as_str().unwrap_or("").trim());
+                item["message"] = json!(message.chars().take(8000).collect::<String>());
+                item["max_nudges"] = json!(max);
+                item["settle"] = json!(req["settle"].as_u64().unwrap_or(20).clamp(5, 600));
+                item["until"] = if hours > 0.0 { json!(crate::util::now_secs() + (hours * 3600.0) as u64) } else { Value::Null };
+                item["finish_phrase"] = json!(phrase);
+                item["paused"] = json!(false);
+                item["nudges"] = json!(0);
+                item["log"] = json!([]);
+            }
+            items.insert(id, item);
+        }
+        if action == "nudge" {
+            tokio::spawn(run_nudge(d.clone(), id, subjects));
+            return json!({"ok": true, "id": id, "session": started_session});
         }
         let d = d.clone();
         let mode = mode.to_owned();
@@ -280,6 +356,147 @@ impl Monitors {
             }
         });
         json!({"ok": true, "id": id, "session": started_session})
+    }
+}
+
+/// Types the user's words into Claude each time it has truly finished (not at a usage limit,
+/// not at a question), so a long job carries on by itself while the user is away.
+async fn run_nudge(d: Arc<Daemon>, id: u64, mut subjects: Vec<Watched>) {
+    let say = |text: String| { let _ = d.events.send(json!({"event": "attention", "session": 0, "name": "Ripple Monitor", "text": text, "kind": "message"})); };
+    let finish = |status: &str, reason: &str| {
+        if let Some(item) = d.monitors.items.lock().unwrap().get_mut(&id) {
+            if item["status"] == "watching" { item["status"] = json!(status); item["result"] = json!({"ok": true, "reason": reason}); }
+        }
+    };
+    loop {
+        let cfg = { d.monitors.items.lock().unwrap().get(&id).cloned() };
+        let Some(cfg) = cfg else { return };
+        if cfg["status"] != "watching" { return; }
+        let paused = cfg["paused"].as_bool().unwrap_or(false);
+        let settle = Duration::from_secs(cfg["settle"].as_u64().unwrap_or(20));
+        let max = cfg["max_nudges"].as_u64().unwrap_or(20) as u32;
+        let phrase = cfg["finish_phrase"].as_str().unwrap_or("").to_string();
+        let mut send_now = cfg["send_now"].as_bool().unwrap_or(false);
+        if send_now { if let Some(i) = d.monitors.items.lock().unwrap().get_mut(&id) { i["send_now"] = json!(false); } }
+        if let Some(until) = cfg["until"].as_u64() {
+            if crate::util::now_secs() >= until {
+                finish("completed", "Time limit reached");
+                say("Keep-working monitor: the time limit was reached, so it stopped sending words".into());
+                return;
+            }
+        }
+        let mut log_new: Vec<Value> = vec![];
+        let mut stop: Option<(&str, String)> = None;
+        for w in &mut subjects {
+            if w.dead { continue; }
+            if w.session.ended.borrow().is_some() { w.dead = true; w.label = "Session ended".into(); continue; }
+            let (program, _) = w.session.foreground();
+            let text = w.session.peek();
+            let kind = claude_state(&text, &program);
+            match kind {
+                ClaudeState::Working => {
+                    w.busy = true; w.ready_since = None; w.limit = None; w.stalls = 0; w.awaiting = None; w.unknown_since = None;
+                    w.label = "Working".into();
+                }
+                ClaudeState::Ready => {
+                    w.unknown_since = None; w.limit = None;
+                    let sig = prompt_sig(&text);
+                    // Somebody typing on the line restarts the wait, so words never land in a half written message.
+                    if sig != w.sig { w.sig = sig; w.ready_since = None; }
+                    let since = *w.ready_since.get_or_insert_with(Instant::now);
+                    let waited = since.elapsed();
+                    if !w.busy {
+                        if let Some(a) = w.awaiting {
+                            if a.elapsed() > Duration::from_secs(60) {
+                                // The words did not start Claude working again. Try once more, but not for ever.
+                                w.stalls += 1; w.awaiting = None; w.busy = true; w.ready_since = None;
+                                if w.stalls >= 3 {
+                                    stop = Some(("failed", format!("{}: Claude did not react to {} messages in a row", w.session.display_name(), w.stalls)));
+                                }
+                            }
+                        }
+                        w.label = if w.awaiting.is_some() { "Words sent, waiting for it to start".into() } else { "Ready, waiting to see it work".into() };
+                    }
+                    let maxed = w.nudges >= max;
+                    if !phrase.is_empty() && w.busy && waited >= Duration::from_secs(3) {
+                        let now = count_phrase(&text, &phrase);
+                        if now > w.base_phrase {
+                            stop = Some(("completed", format!("{}: Claude said it is truly finished", w.session.display_name())));
+                        }
+                        if now < w.base_phrase { w.base_phrase = now; }
+                    }
+                    if maxed && w.busy { w.label = format!("Sent all {max}, finished"); }
+                    let go = !paused && !maxed && stop.is_none()
+                        && ((w.busy && waited >= settle) || send_now);
+                    if w.busy && !maxed { w.label = if paused { "Finished, paused".into() } else { format!("Finished, sending words in {} s", settle.saturating_sub(waited).as_secs()) }; }
+                    if go {
+                        send_now = false;
+                        let messages: Vec<&str> = cfg["message"].as_str().unwrap_or(DEFAULT_NUDGE).split("\n---\n").map(str::trim).filter(|m| !m.is_empty()).collect();
+                        let message = messages.get(w.nudges as usize % messages.len().max(1)).copied().unwrap_or(DEFAULT_NUDGE);
+                        let clean: String = message.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        let before = count_phrase(&text, &phrase);
+                        let sent = async {
+                            w.session.write(clean.as_bytes()).await?;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            w.session.write(b"\r").await
+                        }.await;
+                        match sent {
+                            Ok(()) => {
+                                w.nudges += 1; w.busy = false; w.ready_since = None; w.awaiting = Some(Instant::now());
+                                w.base_phrase = before + usize::from(!phrase.is_empty() && squash(&clean).contains(&phrase));
+                                w.label = format!("Sent words ({} of {max})", w.nudges);
+                                log_new.push(json!({"t": crate::util::now_secs(), "session": w.session.display_name(),
+                                    "text": clean.chars().take(160).collect::<String>(), "n": w.nudges}));
+                            }
+                            Err(e) => { w.label = format!("Could not type: {e}"); }
+                        }
+                    }
+                }
+                ClaudeState::Limit | ClaudeState::LimitAuto => {
+                    w.ready_since = None; w.unknown_since = None; w.awaiting = None;
+                    w.label = if kind == ClaudeState::LimitAuto { "Usage limit, will carry on by itself" } else { "Usage limit, waiting" }.into();
+                    if w.limit.is_none() || (w.limit == Some(ClaudeState::Limit) && kind == ClaudeState::LimitAuto) {
+                        say(format!("{}: {}", w.session.display_name(), w.label));
+                    }
+                    w.limit = Some(kind);
+                }
+                ClaudeState::Unknown => {
+                    w.ready_since = None;
+                    let since = *w.unknown_since.get_or_insert_with(Instant::now);
+                    // A brief odd screen between two states is normal; a long one means someone has to look.
+                    if since.elapsed() > Duration::from_secs(15) { w.busy = false; w.awaiting = None; w.label = "Needs you (question, dialog or error)".into(); }
+                    else if w.label.starts_with("Finished") || w.label.starts_with("Ready") { w.label = "Checking the screen".into(); }
+                }
+            }
+        }
+        let all_over = subjects.iter().all(|w| w.dead || (w.nudges >= max && w.busy && w.awaiting.is_none()));
+        {
+            let mut items = d.monitors.items.lock().unwrap();
+            let Some(item) = items.get_mut(&id) else { return };
+            if item["status"] != "watching" { return; }
+            item["remaining"] = Value::Null;
+            item["sessions"] = json!(subjects.iter().map(|s| json!({"id": s.session.id, "name": s.session.display_name(), "status": s.label, "nudges": s.nudges})).collect::<Vec<_>>());
+            item["nudges"] = json!(subjects.iter().map(|s| s.nudges).sum::<u32>());
+            if !log_new.is_empty() {
+                let log = item["log"].as_array_mut().unwrap();
+                log.extend(log_new);
+                let extra = log.len().saturating_sub(40);
+                log.drain(..extra);
+            }
+        }
+        if let Some((status, reason)) = stop {
+            finish(status, &reason);
+            say(format!("Keep-working monitor stopped: {reason}"));
+            return;
+        }
+        if all_over {
+            let total: u32 = subjects.iter().map(|s| s.nudges).sum();
+            let reason = if subjects.iter().all(|w| w.dead) { "The sessions ended".to_string() } else { format!("Sent {total} messages, the limit you set") };
+            finish("completed", &reason);
+            say(format!("Keep-working monitor finished: {reason}"));
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 

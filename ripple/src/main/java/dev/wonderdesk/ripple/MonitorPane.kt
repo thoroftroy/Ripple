@@ -33,6 +33,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+private const val DEFAULT_WORDS = "You stopped, but I'm not here to check and this is not finished. Go back over my original request line by line, find anything that is missing, half done or sloppy, and fix it. Test it properly, polish it until it is excellent, and do not cut corners or be lazy. Keep working on your own until it is truly complete."
+private const val TEST_WORDS = "Before you stop, actually run and test everything you built, as a user would. Fix every bug and rough edge you find, then check your work against my original request again. Do not stop until all of it works and is verified."
+private const val CONTINUE_WORDS = "Keep going. Continue with the rest of the task without waiting for me."
 private val CLAUDE_TINT = Color(0xFFD9772B)
 private val COMMAND_TINT = Color(0xFF2E9E44)
 private val SLEEP_TINT = Color(0xFF5B5FD6)
@@ -54,6 +57,9 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
     var action by remember { mutableStateOf("notify") }
     var command by remember { mutableStateOf("") }
     var runCommand by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf(DEFAULT_WORDS) }
+    var maxNudges by remember { mutableStateOf(20) }
+    var hours by remember { mutableStateOf(0) }
     var cwd by remember(link) { mutableStateOf(link.computer.home) }
     var items by remember { mutableStateOf<List<JSONObject>?>(null) }
     var confirm by remember { mutableStateOf(false) }
@@ -90,10 +96,12 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         }
     }
 
+    // Sending words only makes sense for Claude, so switching to a command watch picks something else.
+    LaunchedEffect(mode) { if (mode != "claude" && action == "nudge") action = "notify" }
     val ready = connected && when (mode) {
         "claude" -> selected.isNotEmpty()
         else -> runCommand.isNotBlank()
-    } && (action != "command" || command.isNotBlank())
+    } && (action != "command" || command.isNotBlank()) && (action != "nudge" || message.isNotBlank())
     val summary = buildString {
         append("When ")
         if (mode == "claude") {
@@ -107,6 +115,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         } else append(if (runCommand.isBlank()) "the command finishes" else "“${runCommand.trim()}” finishes without errors")
         append(", ")
         append(when (action) {
+            "nudge" -> "type your words to it so it keeps working (up to $maxNudges times${if (hours > 0) ", for ${hours} h" else ""})"
             "sleep" -> "put ${link.computer.name} to sleep"
             "command" -> if (command.isBlank()) "run a command" else "run “${command.trim()}”"
             else -> "send a notification to this phone"
@@ -118,6 +127,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         val request = JSONObject().put("op", "monitor_start").put("sessions", JSONArray(if (mode == "claude") selected.toList() else emptyList<Int>()))
             .put("mode", mode).put("condition", condition).put("action", action).put("command", command.trim())
             .put("run_command", if (mode == "exit_success") runCommand.trim() else "").put("cwd", cwd)
+            .put("message", message.trim()).put("max_nudges", maxNudges).put("until_hours", hours)
         scope.launch {
             val result = withContext(Dispatchers.IO) { link.ask(request) }
             starting = false
@@ -126,6 +136,10 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         }
     }
 
+    fun edit(id: Int, body: JSONObject) = scope.launch {
+        val r = withContext(Dispatchers.IO) { link.ask(body.put("op", "monitor_edit").put("id", id)) }
+        r.onFailure { toast(friendlyError(it.message, link.computer.name)) }; refreshList()
+    }
     val list = items.orEmpty()
     val active = list.filter { it.optString("status") in setOf("watching", "countdown", "running") }
     val earlier = list.filter { it !in active }
@@ -135,7 +149,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         // What is being watched right now comes first: a countdown is something you may want to stop.
         if (active.isNotEmpty()) Panel(title = "Watching now") {
             active.forEachIndexed { i, item ->
-                MonitorCard(item, link.computer.name, Modifier.panelItem(i, active.size)) {
+                MonitorCard(item, link.computer.name, Modifier.panelItem(i, active.size), onEdit = { body -> edit(item.optInt("id"), body) }) {
                     scope.launch {
                         val r = withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "monitor_cancel").put("id", item.optInt("id"))) }
                         toast(r.fold({ "Stopped" }, { friendlyError(it.message, link.computer.name) })); refreshList()
@@ -196,13 +210,35 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
                 }
 
                 StepTitle(3, "Then")
+                if (mode == "claude") ChoiceTile("Keep it working", "Types your words to Claude each time it truly finishes, so it carries on while you are away. Not at a usage limit or a question",
+                    WonderIcons.Edit, CLAUDE_TINT, action == "nudge", Modifier.fillMaxWidth()) { action = "nudge" }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChoiceTile("Notify me", "On this phone", WonderIcons.Notifications, NOTIFY_TINT, action == "notify", Modifier.weight(1f)) { action = "notify" }
                     ChoiceTile("Sleep", "Put ${link.computer.name} to sleep", WonderIcons.Bedtime, SLEEP_TINT, action == "sleep", Modifier.weight(1f)) { action = "sleep" }
                     ChoiceTile("Run", "A command of yours", WonderIcons.PlayArrow, COMMAND_TINT, action == "command", Modifier.weight(1f)) { action = "command" }
                 }
+                if (action == "nudge") {
+                    Field(message, { message = it.take(2000) }, "What to say to Claude", singleLine = false, minLines = 4)
+                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip("Polish it", message == DEFAULT_WORDS, { message = DEFAULT_WORDS })
+                        Chip("Test everything", message == TEST_WORDS, { message = TEST_WORDS })
+                        Chip("Just continue", message == CONTINUE_WORDS, { message = CONTINUE_WORDS })
+                    }
+                    Text("Put a line with --- between several messages and they are used in turn.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+                    Text("Stop after", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
+                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        for (n in listOf(3, 10, 20, 50, 200)) Chip("$n times", maxNudges == n, { maxNudges = n })
+                    }
+                    Text("Or after", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
+                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip("No time limit", hours == 0, { hours = 0 })
+                        for (h in listOf(1, 3, 6, 12, 24)) Chip("$h h", hours == h, { hours = h })
+                    }
+                    Text("It waits until Claude has sat finished at its prompt for 20 seconds, never types while you are typing, and stops if Claude ignores it three times. It only reads the screen, so you can still jump in at any time.",
+                        style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+                }
                 if (action == "command") Field(command, { command = it }, "Command to run, like systemctl poweroff")
-                if (action != "notify") Text("You get 30 seconds to cancel first, from here or the notification.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+                if (action == "sleep" || action == "command") Text("You get 30 seconds to cancel first, from here or the notification.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
 
                 // The whole thing in one plain sentence before you start it.
                 Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.accent.copy(alpha = .08f)).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -221,7 +257,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         }) {
             if (showEarlier) earlier.take(10).let { shown ->
                 shown.forEachIndexed { i, item ->
-                    MonitorCard(item, link.computer.name, Modifier.panelItem(i, shown.size), onCancel = null)
+                    MonitorCard(item, link.computer.name, Modifier.panelItem(i, shown.size), onEdit = null, onCancel = null)
                     if (i < shown.lastIndex) PanelDivider(0.dp)
                 }
             }
@@ -229,7 +265,10 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         if (items == null && connected) LoadingStatus("Asking ${link.computer.name} what it is watching…", compact = true)
     }
 
-    if (confirm) {
+    if (confirm && action == "nudge") {
+        ConfirmDialog("Keep Claude working?", "$summary\n\nIt types this into the selected sessions:\n${message.trim().take(300)}\n\nClaude is judged from its screen, so it can occasionally be wrong. You can pause, send now or stop it from the list.",
+            "Start", { confirm = false; start() }, { confirm = false })
+    } else if (confirm) {
         val what = if (action == "sleep") "${link.computer.name} goes to sleep" else "this runs on ${link.computer.name}:\n${command.trim()}"
         ConfirmDialog("Start this monitor?", "$summary\n\nWhen it happens you get 30 seconds to cancel, then $what" +
             (if (mode == "claude") "\n\nClaude is judged from its screen, so it can occasionally be wrong." else ""),
@@ -279,7 +318,7 @@ private fun Badge(text: String, tint: Color) {
 
 /** One monitor: what it waits for, how each session is doing, and during the 30 second countdown a big Cancel. */
 @Composable
-private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, onCancel: (() -> Unit)?) {
+private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, onEdit: ((JSONObject) -> Unit)?, onCancel: (() -> Unit)?) {
     val p = wonderPalette()
     val status = item.optString("status")
     val action = item.optString("action")
@@ -288,7 +327,7 @@ private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, 
     val subjects = item.optJSONArray("sessions") ?: JSONArray()
     val names = (0 until subjects.length()).mapNotNull { subjects.optJSONObject(it)?.optString("name") }.filter { it.isNotBlank() }
     val (statusText, statusTint, statusIcon) = when (status) {
-        "watching" -> Triple("Watching", p.accent, WonderIcons.Visibility)
+        "watching" -> Triple(if (action == "nudge") (if (item.optBoolean("paused")) "Paused" else "Keeping it working") else "Watching", p.accent, WonderIcons.Visibility)
         "countdown" -> Triple(when (action) { "sleep" -> "Sleeping in ${remaining ?: 0} s"; "command" -> "Running in ${remaining ?: 0} s"; else -> "Notifying" }, Color(0xFFE8831E), WonderIcons.HourglassBottom)
         "running" -> Triple("Doing it now", Color(0xFFE8831E), WonderIcons.Bolt)
         "completed" -> Triple("Done", p.success, WonderIcons.CheckCircle)
@@ -297,7 +336,7 @@ private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, 
         else -> Triple(status.replaceFirstChar { it.uppercase() }, p.secondaryText, WonderIcons.Info)
     }
     val what = (if (claude) "Claude in " + (names.ifEmpty { listOf("${subjects.length()} sessions") }.joinToString(", ")) else "Command " + (names.firstOrNull() ?: "")) +
-        " → " + when (action) { "sleep" -> "sleep $computer"; "command" -> "run a command"; else -> "notify" }
+        " → " + when (action) { "sleep" -> "sleep $computer"; "command" -> "run a command"; "nudge" -> "say “${item.optString("message").take(40)}…” (sent ${item.optInt("nudges")} of ${item.optInt("max_nudges")})"; else -> "notify" }
     Column(modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(32.dp).clip(RoundedCornerShape(9.dp)).background(statusTint.copy(alpha = .16f)), contentAlignment = Alignment.Center) {
@@ -310,6 +349,21 @@ private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, 
             }
             if (onCancel != null && (status == "watching" || status == "countdown"))
                 WButton(if (status == "countdown") "Cancel" else "Stop", onCancel, kind = if (status == "countdown") ButtonKind.Primary else ButtonKind.Plain)
+        }
+        if (action == "nudge") {
+            val log = item.optJSONArray("log") ?: JSONArray()
+            val reason = item.optJSONObject("result")?.optString("reason").orEmpty()
+            if (reason.isNotBlank()) Text(reason, style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+            for (i in maxOf(0, log.length() - 3) until log.length()) {
+                val l = log.optJSONObject(i) ?: continue
+                Text("#${l.optInt("n")} ${java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(java.util.Date(l.optLong("t") * 1000))} · ${l.optString("session")}",
+                    style = MaterialTheme.typography.labelSmall, color = p.secondaryText, maxLines = 1)
+            }
+            if (status == "watching" && onEdit != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                WButton("Send now", { onEdit(JSONObject().put("send_now", true)) })
+                WButton(if (item.optBoolean("paused")) "Resume" else "Pause", { onEdit(JSONObject().put("paused", !item.optBoolean("paused"))) })
+                WButton("+10 more", { onEdit(JSONObject().put("max_nudges", item.optInt("max_nudges") + 10)) })
+            }
         }
         if (status == "countdown" && remaining != null)
             LinearProgressIndicator(progress = { (remaining / 30f).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)), color = Color(0xFFE8831E), trackColor = p.panelBorder)

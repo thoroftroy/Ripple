@@ -386,6 +386,7 @@ class MonitorPage(Gtk.Box):
         self.action.append("notify", "Send a notification")
         self.action.append("sleep", "Sleep the computer")
         self.action.append("command", "Run a command")
+        self.action.append("nudge", "Keep it working: type words to Claude each time it finishes")
         self.action.set_active_id("notify")
         for widget in (self.mode, self.condition, self.action):
             row = Gtk.Box(spacing=8)
@@ -403,6 +404,18 @@ class MonitorPage(Gtk.Box):
         self.command = Gtk.Entry()
         self.command.set_placeholder_text("Command to run when the condition is met")
         self.pack_start(self.command, False, False, 0)
+        self.words = Gtk.Entry(text="")
+        self.words.set_placeholder_text("Keep it working: what to say to Claude (empty = keep polishing, do not be lazy)")
+        self.pack_start(self.words, False, False, 0)
+        row = Gtk.Box(spacing=8)
+        row.pack_start(Gtk.Label(label="Stop after this many messages"), False, False, 0)
+        self.max_nudges = Gtk.SpinButton.new_with_range(1, 500, 1)
+        self.max_nudges.set_value(20)
+        row.pack_start(self.max_nudges, False, False, 0)
+        row.pack_start(Gtk.Label(label="or this many hours (0 = no limit)"), False, False, 0)
+        self.hours = Gtk.SpinButton.new_with_range(0, 168, 1)
+        row.pack_start(self.hours, False, False, 0)
+        self.pack_start(row, False, False, 0)
         self.pack_start(Gtk.Label(label="Claude detection is an estimate. Command exit monitoring requires a session started with a command.", xalign=0, wrap=True), False, False, 0)
         button = Gtk.Button(label="Start monitoring")
         button.connect("clicked", self.start)
@@ -474,7 +487,9 @@ class MonitorPage(Gtk.Box):
         text = "The monitor runs on this computer even when Ripple is closed."
         if run_command:
             text += "\n\nStart now: " + run_command
-        if action != "notify":
+        if action == "nudge":
+            text += "\n\nWhen Claude has really finished, Ripple types your words to it and presses Enter, up to %d times. It never types while you are typing, and stops if Claude ignores it three times." % self.max_nudges.get_value_as_int()
+        elif action != "notify":
             text += " The selected action is real. There is a 30 second countdown before it runs."
         if self.mode.get_active_id() == "claude":
             text += " Claude completion is inferred from its screen and can be wrong."
@@ -490,7 +505,9 @@ class MonitorPage(Gtk.Box):
         try:
             result = request({"op": "monitor_start", "sessions": ids, "mode": self.mode.get_active_id(),
                               "condition": self.condition.get_active_id(), "action": action, "command": command,
-                              "run_command": run_command, "cwd": self.cwd.get_text()})
+                              "run_command": run_command, "cwd": self.cwd.get_text(),
+                              "message": self.words.get_text().strip(), "max_nudges": self.max_nudges.get_value_as_int(),
+                              "until_hours": self.hours.get_value_as_int()})
             self.message.set_text("Monitor %s started." % result["id"])
             self.refresh()
         except Exception as e:

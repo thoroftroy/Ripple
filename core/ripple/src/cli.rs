@@ -22,6 +22,14 @@ Usage:
   ripple devices              paired phones
   ripple forget NAME|ID       unpair a phone
   ripple send FILE…           offer files to your phone (they also land in the shared folder)
+  ripple keepgoing [SESSION…] [--message TEXT] [--max N] [--hours H] [--settle SECS]
+                              when Claude really finishes, type your words to it so it keeps
+                              working (default words: keep polishing, don't be lazy).
+                              No SESSION: every session running Claude. Needs no phone.
+  ripple monitors             list monitors and what keep-going has sent
+  ripple monitor-send ID      send the words now (when Claude is at its prompt)
+  ripple monitor-pause ID     pause or (monitor-resume ID) resume sending words
+  ripple monitor-stop ID      stop a monitor
   ripple notify TEXT          send a notification to connected phones
   ripple status               addresses, doorbell and connection details
   ripple config [KEY VALUE]   show or change settings
@@ -71,6 +79,36 @@ async fn run(args: Vec<String>) -> Result<i32> {
         "rename" => {
             let id = resolve_session(rest.first().ok_or_else(|| anyhow!("which session?"))?).await?;
             req(json!({"op": "rename", "id": id, "name": rest[1..].join(" ")})).await?;
+            Ok(0)
+        }
+        "keepgoing" | "keep-going" => keepgoing_cmd(rest).await,
+        "monitors" => {
+            let r = req(json!({"op": "monitor_list"})).await?;
+            let list = r["monitors"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() { println!("No monitors."); }
+            for m in list {
+                println!("#{}  {}  {}  sent {}", m["id"], m["action"].as_str().unwrap_or("?"), m["status"].as_str().unwrap_or("?"), m["nudges"].as_u64().unwrap_or(0));
+                for s in m["sessions"].as_array().cloned().unwrap_or_default() {
+                    println!("      {}: {}", s["name"].as_str().unwrap_or("?"), s["status"].as_str().unwrap_or(""));
+                }
+                for l in m["log"].as_array().cloned().unwrap_or_default().iter().rev().take(5) {
+                    println!("      sent {} to {}: {}", ago(l["t"].as_u64().unwrap_or(0)), l["session"].as_str().unwrap_or("?"), l["text"].as_str().unwrap_or(""));
+                }
+                if let Some(r) = m["result"]["reason"].as_str() { println!("      ended: {r}"); }
+            }
+            Ok(0)
+        }
+        "monitor-send" | "monitor-pause" | "monitor-resume" => {
+            let id: u64 = rest.first().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("which monitor? (see `ripple monitors`)"))?;
+            let body = match cmd { "monitor-send" => json!({"send_now": true}), "monitor-pause" => json!({"paused": true}), _ => json!({"paused": false}) };
+            let mut body = body;
+            body["op"] = json!("monitor_edit"); body["id"] = json!(id);
+            req(body).await?;
+            Ok(0)
+        }
+        "monitor-stop" => {
+            let id: u64 = rest.first().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("which monitor? (see `ripple monitors`)"))?;
+            req(json!({"op": "monitor_cancel", "id": id})).await?;
             Ok(0)
         }
         "pair" => pair_cmd(rest).await,
@@ -188,6 +226,35 @@ pub async fn req(v: Value) -> Result<Value> {
     let (mut r, mut w) = s.into_split();
     proto::write_json(&mut w, &v).await?;
     proto::check(proto::read_json(&mut r).await?)
+}
+
+async fn keepgoing_cmd(rest: Vec<String>) -> Result<i32> {
+    let (mut names, mut message, mut max, mut hours, mut settle) = (vec![], String::new(), 20u64, 0f64, 20u64);
+    let mut it = rest.into_iter();
+    while let Some(a) = it.next() {
+        let mut val = |what: &str| it.next().ok_or_else(|| anyhow!("{what} needs a value"));
+        match a.as_str() {
+            "--message" | "-m" => message = val("--message")?,
+            "--max" => max = val("--max")?.parse()?,
+            "--hours" => hours = val("--hours")?.parse()?,
+            "--settle" => settle = val("--settle")?.parse()?,
+            _ => names.push(a),
+        }
+    }
+    let mut ids = vec![];
+    if names.is_empty() {
+        let r = req(json!({"op": "sessions"})).await?;
+        for s in r["sessions"].as_array().cloned().unwrap_or_default() {
+            if s["program"].as_str().is_some_and(|p| p.contains("claude")) { ids.push(s["id"].clone()); }
+        }
+        if ids.is_empty() { bail!("no session is running Claude (see `ripple ls`)"); }
+    } else {
+        for n in &names { ids.push(json!(resolve_session(n).await?)); }
+    }
+    let r = req(json!({"op": "monitor_start", "mode": "claude", "condition": "all", "action": "nudge", "sessions": ids,
+        "message": message, "max_nudges": max, "until_hours": hours, "settle": settle})).await?;
+    println!("Keep-going monitor #{} started for {} session(s). It runs on this computer; stop it with `ripple monitor-stop {}`.", r["id"], ids.len(), r["id"]);
+    Ok(0)
 }
 
 async fn resolve_session(key: &str) -> Result<u64> {

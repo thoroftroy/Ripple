@@ -1,5 +1,11 @@
 # Ripple changelog
 
+## v0.7.7
+
+- **Keep it working.** The Monitor can now send words to Claude, not just notify or run a command. When Claude has really finished (sat at its prompt for 20 seconds after working, not at a usage limit, a question, a dialog or an error) Ripple types your message and presses Enter, so a long job carries on while you are away. Pick the words (Polish it, Test everything, Just continue, or your own; several messages separated by a line with --- are used in turn), how many times to stop after, and an optional time limit. It never types while you are typing at the prompt, waits if Claude is at a usage limit and carries on afterwards, and stops (with a notification) if Claude ignores the words three times in a row
+- Each keep-working monitor shows how many times it has sent words and when. Send now, Pause or Resume and +10 more are buttons on the monitor, and changing the words or the limit works while it runs
+- New commands on the computer: ripple keepgoing, ripple monitors, ripple monitor-send, ripple monitor-pause, ripple monitor-resume and ripple monitor-stop. This needs Ripple for Linux 0.1.31 on the computer (ripple update)
+
 ## v0.7.6
 
 - Fixed the thin bright horizontal lines across the moving background: the strips of light were drawn overlapping by a pixel, so every strip edge showed. They now meet exactly and fade smoothly

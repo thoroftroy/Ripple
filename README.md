@@ -14,6 +14,19 @@ Your computer's terminal, on your phone. Start something on the computer (a buil
 - **Notifications.** A bell or `ripple notify TEXT` on the computer shows a notification on the phone, so you know when a long job finishes.
 - **Monitor.** Open Monitor on the computer or phone to see computer usage and watch sessions. Choose a notification, sleep, or a command to run when the chosen condition is met. Monitors run on the computer even when the phone disconnects.
 
+### Keep it working
+
+Choose **Keep it working** in the Monitor (or run `ripple keepgoing`) and
+Ripple types your words to Claude each time it truly finishes: for example
+"you stopped, this is not finished, check everything, polish it, don't be
+lazy". It waits until Claude has been idle at its prompt for 20 seconds after
+working, never at a usage limit, question or error, and never while someone
+is typing. It stops after the number of messages or the time you choose, or
+if Claude ignores it three times. Send now, Pause and Stop are on the monitor.
+
+    ripple keepgoing [SESSION…] [--message TEXT] [--max N] [--hours H]
+    ripple monitors | monitor-send ID | monitor-pause ID | monitor-stop ID
+
 ### Monitor safety and limits
 
 Starting a monitor requires confirmation. Sleep and command actions have a
