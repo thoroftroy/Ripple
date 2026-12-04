@@ -97,8 +97,26 @@ pub fn dual_stack_udp(port: u16) -> Result<UdpSocket> {
 }
 
 pub fn endpoint(port: u16, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint> {
+    endpoint_with(port, server, None)
+}
+
+/// [endpoint], with the stateless-reset key derived from [reset_seed] (the computer's private key). The key then stays the same
+/// across restarts, so when the daemon restarts, a phone still talking on the old connection is told at once that it is gone
+/// and reconnects, instead of waiting out the 60 second idle timeout with a frozen screen.
+pub fn endpoint_with(port: u16, server: Option<quinn::ServerConfig>, reset_seed: Option<&[u8]>) -> Result<quinn::Endpoint> {
     let sock = dual_stack_udp(port)?;
-    let ep = quinn::Endpoint::new(quinn::EndpointConfig::default(), server, sock, Arc::new(quinn::TokioRuntime))?;
+    let cfg = match reset_seed {
+        Some(seed) => {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(b"ripple stateless reset v1");
+            h.update(seed);
+            let k = h.finalize();
+            quinn::EndpointConfig::new(Arc::new(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &k)))
+        }
+        None => quinn::EndpointConfig::default(),
+    };
+    let ep = quinn::Endpoint::new(cfg, server, sock, Arc::new(quinn::TokioRuntime))?;
     Ok(ep)
 }
 

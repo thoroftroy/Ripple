@@ -176,6 +176,67 @@ class MonitorDaemonTest(unittest.TestCase):
         self.assertTrue(self.request({"op": "monitor_cancel", "id": result["id"]})["ok"])
         self.request({"op": "kill", "id": sid})
 
+    def fake_claude(self, name):
+        """A pretend Claude: shows its prompt, and on each line typed works for two seconds then shows the prompt again."""
+        fake = self.root / "claude"
+        if not fake.exists():
+            fake.symlink_to("/usr/bin/python3")
+        log = self.root / f"{name}.log"
+        script = self.root / f"{name}.py"
+        script.write_text(
+            "import sys, time\n"
+            "def ready():\n"
+            "    print('\\x1b[2J\\x1b[H', end='')\n"
+            "    print('────────────'); print('❯ '); print('────────────'); print('auto mode on (shift+tab to cycle)', flush=True)\n"
+            "ready()\n"
+            "for line in sys.stdin:\n"
+            f"    open({str(log)!r}, 'a').write(line)\n"
+            "    print('\\x1b[2J\\x1b[H', end=''); print('Thinking · esc to interrupt', flush=True)\n"
+            "    time.sleep(2)\n"
+            "    ready()\n"
+        )
+        sid = self.request({"op": "new", "name": name, "cwd": str(self.root), "command": f"exec {fake} -u {script}"})["id"]
+        self.wait_for(lambda: self.request({"op": "peek", "id": sid})["session"]["program"] == "claude")
+        return sid, log
+
+    @staticmethod
+    def lines(log):
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_keep_working_serves_every_session_without_a_count_limit(self):
+        # Both sessions sit at the prompt when the monitor starts: both must get words, again and again (no count limit),
+        # and Stop must end it at once.
+        a, log_a = self.fake_claude("first")
+        b, log_b = self.fake_claude("second")
+        result = self.request({"op": "monitor_start", "mode": "claude", "condition": "all", "action": "nudge",
+                               "sessions": [a, b], "message": "carry on", "max_nudges": 0, "settle": 5})
+        self.assertTrue(result["ok"], result)
+        try:
+            self.wait_for(lambda: len(self.lines(log_a)) >= 3 and len(self.lines(log_b)) >= 3, seconds=60)
+        except AssertionError:
+            raise AssertionError(f"{self.lines(log_a)} {self.lines(log_b)} {self.item(result['id'])}")
+        self.assertEqual(set(self.lines(log_a) + self.lines(log_b)), {"carry on"})
+        self.assertEqual(self.item(result["id"])["status"], "watching", "no count limit: still going")
+        self.assertTrue(self.request({"op": "monitor_cancel", "id": result["id"]})["ok"])
+        sent = (len(self.lines(log_a)), len(self.lines(log_b)))
+        time.sleep(9)
+        self.assertEqual((len(self.lines(log_a)), len(self.lines(log_b))), sent, "words were sent after Stop")
+        for sid in (a, b):
+            self.request({"op": "kill", "id": sid})
+
+    def test_one_session_finishing_does_not_stop_the_other(self):
+        a, log_a = self.fake_claude("done")
+        b, log_b = self.fake_claude("going")
+        a_dead = self.request({"op": "monitor_start", "mode": "claude", "condition": "all", "action": "nudge",
+                               "sessions": [a, b], "message": "next", "max_nudges": 0, "settle": 5})
+        self.wait_for(lambda: len(self.lines(log_a)) >= 1, seconds=30)
+        self.request({"op": "kill", "id": a})
+        start = len(self.lines(log_b))
+        self.wait_for(lambda: len(self.lines(log_b)) >= start + 2, seconds=40)
+        self.assertEqual(self.item(a_dead["id"])["status"], "watching")
+        self.request({"op": "monitor_cancel", "id": a_dead["id"]})
+        self.request({"op": "kill", "id": b})
+
     def test_quic_pair_and_file_transfer(self):
         code = self.request({"op": "pair_code"})["code"]
         subprocess.run([str(CLIENT), "remote", "pair", f"127.0.0.1:{self.port}", code],

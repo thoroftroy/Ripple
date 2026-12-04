@@ -1,5 +1,13 @@
 # Ripple changelog
 
+## v0.8.0
+
+- **Keep it working, with no count limit.** The Monitor has a No limit choice, so it keeps sending your words until you stop it. Every selected session now gets its own message when it is ready, one session finishing no longer stops the others, and Send now sends to all of them
+- **Sessions no longer look ended after the computer restarts Ripple.** Sessions keep their numbers across a restart, the phone reconnects within about 15 seconds instead of a minute, and the terminal picks up where it was. Close on an ended session only closes it on the phone; it never stops a session that is still running on the computer
+- Eco mode shows Leave eco mode only when the computer is actually in it, and leaving puts the power profile and brightness back as they were before
+- Fixed a crash when Ripple was opened and left again very quickly
+- Needs Ripple for Linux 0.1.32 on the computer for the new Monitor and eco features (ripple update)
+
 ## v0.7.7
 
 - **Keep it working.** The Monitor can now send words to Claude, not just notify or run a command. When Claude has really finished (sat at its prompt for 20 seconds after working, not at a usage limit, a question, a dialog or an error) Ripple types your message and presses Enter, so a long job carries on while you are away. Pick the words (Polish it, Test everything, Just continue, or your own; several messages separated by a line with --- are used in turn), how many times to stop after, and an optional time limit. It never types while you are typing at the prompt, waits if Claude is at a usage limit and carries on afterwards, and stops (with a notification) if Claude ignores the words three times in a row

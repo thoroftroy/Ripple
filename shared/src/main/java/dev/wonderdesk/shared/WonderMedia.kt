@@ -36,6 +36,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -288,9 +289,18 @@ fun WonderVideo(uri: Uri, active: Boolean, controls: Boolean, onToggleControls: 
     val context = LocalContext.current
     val view = LocalView.current
     val c = rememberPlayerChrome()
+    // Only the page on screen holds a prepared player. Pages next to it (the pager keeps them composed) stay unprepared and
+    // show a small poster, and a page that left the screen gives its decoder and buffer back after a moment. Before this,
+    // every composed video page buffered up to 128 MB (ExoPlayer's default for video) and two big phone videos side by side
+    // ran the app out of memory while swiping.
     val player = remember(uri) {
-        ExoPlayer.Builder(context).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build().apply {
-            setMediaItem(MediaItem.fromUri(uri)); prepare(); if (startAt > 0) seekTo(startAt)
+        val load = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(2_000, 12_000, 1_000, 2_000)
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        ExoPlayer.Builder(context).setLoadControl(load).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build().apply {
+            setMediaItem(MediaItem.fromUri(uri))
         }
     }
     var playing by remember { mutableStateOf(false) }
@@ -303,24 +313,38 @@ fun WonderVideo(uri: Uri, active: Boolean, controls: Boolean, onToggleControls: 
     var muted by remember { mutableStateOf(false) }
     var fill by remember { mutableStateOf(false) }
     var hud by remember { mutableStateOf<String?>(null) }
+    var prepared by remember { mutableStateOf(false) }
+    var firstFrame by remember { mutableStateOf(false) }
+    var savedAt by remember { mutableLongStateOf(startAt) }
     val resumed = rememberIsResumed()
     DisposableEffect(player) {
         val l = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying; view.keepScreenOn = isPlaying }
             override fun onPlaybackStateChanged(state: Int) { ended = state == Player.STATE_ENDED; if (state == Player.STATE_READY) dur = player.duration.coerceAtLeast(0) }
             override fun onPlayerError(e: PlaybackException) { error = "This video can't be played here" }
+            override fun onRenderedFirstFrame() { firstFrame = true }
         }
         player.addListener(l)
-        onDispose { onPosition?.invoke(player.currentPosition, player.duration); player.removeListener(l); player.release(); view.keepScreenOn = false }
+        onDispose { onPosition?.invoke(if (prepared) player.currentPosition else savedAt, if (prepared) player.duration else dur); player.removeListener(l); player.release(); view.keepScreenOn = false }
     }
-    LaunchedEffect(active, resumed) { if (active && resumed) player.play() else player.pause() }
-    LaunchedEffect(controls, playing) {
-        while (true) { pos = player.currentPosition; dur = player.duration.coerceAtLeast(0); delay(if (controls && playing) 200 else 1000) }
+    LaunchedEffect(active, resumed) {
+        if (active && resumed) {
+            if (!prepared) { player.prepare(); if (savedAt > 0) player.seekTo(savedAt); prepared = true }
+            player.play()
+        } else {
+            player.pause()
+            // Give the decoder and buffered video back once the page has really gone (not on every small drag).
+            if (prepared) { delay(if (active) 30_000 else 1_500); savedAt = player.currentPosition.coerceAtLeast(0); player.stop(); prepared = false; firstFrame = false }
+        }
+    }
+    LaunchedEffect(controls, playing, prepared) {
+        while (prepared) { pos = player.currentPosition; dur = player.duration.coerceAtLeast(0); delay(if (controls && playing) 200 else 1000) }
     }
     LaunchedEffect(controls, playing) { if (controls && playing) { delay(3200); onToggleControls(false) } }
     LaunchedEffect(hud) { if (hud != null) { delay(800); hud = null } }
     fun toggle() { if (player.isPlaying) player.pause() else { if (player.playbackState == Player.STATE_ENDED) player.seekTo(0); player.play() } }
     Box(modifier.fillMaxSize()) {
+        if (!audioOnly && !firstFrame) VideoPoster(uri, Modifier.fillMaxSize())
         if (!audioOnly) AndroidView({ ctx -> PlayerView(ctx).apply { useController = false; this.player = player; setShutterBackgroundColor(android.graphics.Color.TRANSPARENT); setBackgroundColor(android.graphics.Color.TRANSPARENT) } },
             Modifier.fillMaxSize(), update = { it.resizeMode = if (fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT })
         else Box(Modifier.align(Alignment.Center).size(180.dp).mediaGlass(c, 36.dp, hud = true), contentAlignment = Alignment.Center) {
@@ -366,4 +390,25 @@ fun WonderVideo(uri: Uri, active: Boolean, controls: Boolean, onToggleControls: 
             }
         }
     }
+}
+
+/** A small still frame for a video page that has no player prepared yet (about 512 px, so it costs about 1 MB). */
+@Composable
+fun VideoPoster(uri: Uri, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    var bmp by remember(uri) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uri) {
+        bmp = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching {
+                if (android.os.Build.VERSION.SDK_INT >= 29 && uri.scheme == "content") context.contentResolver.loadThumbnail(uri, android.util.Size(512, 512), null)
+                else if (uri.scheme != "content" && uri.scheme != "file") null // never download just for a poster
+                else android.media.MediaMetadataRetriever().run {
+                    try { setDataSource(context, uri)
+                        if (android.os.Build.VERSION.SDK_INT >= 27) getScaledFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 512, 512) else getFrameAtTime(0)
+                    } finally { release() }
+                }
+            }.getOrNull()?.asImageBitmap()
+        }
+    }
+    bmp?.let { Image(it, null, modifier, contentScale = ContentScale.Fit) }
 }

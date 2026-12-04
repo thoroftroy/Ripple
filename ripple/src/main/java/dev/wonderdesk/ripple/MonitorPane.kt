@@ -115,7 +115,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         } else append(if (runCommand.isBlank()) "the command finishes" else "“${runCommand.trim()}” finishes without errors")
         append(", ")
         append(when (action) {
-            "nudge" -> "type your words to it so it keeps working (up to $maxNudges times${if (hours > 0) ", for ${hours} h" else ""})"
+            "nudge" -> "type your words to each selected session so it keeps working (${if (maxNudges == 0) "until you stop it" else "up to $maxNudges times each"}${if (hours > 0) ", for ${hours} h" else ""})"
             "sleep" -> "put ${link.computer.name} to sleep"
             "command" -> if (command.isBlank()) "run a command" else "run “${command.trim()}”"
             else -> "send a notification to this phone"
@@ -227,8 +227,11 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
                     Text("Put a line with --- between several messages and they are used in turn.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
                     Text("Stop after", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
                     Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip("No limit", maxNudges == 0, { maxNudges = 0 })
                         for (n in listOf(3, 10, 20, 50, 200)) Chip("$n times", maxNudges == n, { maxNudges = n })
                     }
+                    if (maxNudges == 0) Text("Keeps going until you tap Stop, the time limit is reached or Claude says it is truly finished. It still waits while you type, at questions and at usage limits, and stops a session that ignores it three times.",
+                        style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
                     Text("Or after", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
                     Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Chip("No time limit", hours == 0, { hours = 0 })
@@ -336,7 +339,7 @@ private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, 
         else -> Triple(status.replaceFirstChar { it.uppercase() }, p.secondaryText, WonderIcons.Info)
     }
     val what = (if (claude) "Claude in " + (names.ifEmpty { listOf("${subjects.length()} sessions") }.joinToString(", ")) else "Command " + (names.firstOrNull() ?: "")) +
-        " → " + when (action) { "sleep" -> "sleep $computer"; "command" -> "run a command"; "nudge" -> "say “${item.optString("message").take(40)}…” (sent ${item.optInt("nudges")} of ${item.optInt("max_nudges")})"; else -> "notify" }
+        " → " + when (action) { "sleep" -> "sleep $computer"; "command" -> "run a command"; "nudge" -> "say “${item.optString("message").take(40)}…” (sent ${item.optInt("nudges")}${if (item.optInt("max_nudges") == 0) ", no limit" else " of ${item.optInt("max_nudges")} each"})"; else -> "notify" }
     Column(modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(32.dp).clip(RoundedCornerShape(9.dp)).background(statusTint.copy(alpha = .16f)), contentAlignment = Alignment.Center) {
@@ -360,9 +363,9 @@ private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, 
                     style = MaterialTheme.typography.labelSmall, color = p.secondaryText, maxLines = 1)
             }
             if (status == "watching" && onEdit != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                WButton("Send now", { onEdit(JSONObject().put("send_now", true)) })
+                WButton("Send to all now", { onEdit(JSONObject().put("send_now", true)) })
                 WButton(if (item.optBoolean("paused")) "Resume" else "Pause", { onEdit(JSONObject().put("paused", !item.optBoolean("paused"))) })
-                WButton("+10 more", { onEdit(JSONObject().put("max_nudges", item.optInt("max_nudges") + 10)) })
+                if (item.optInt("max_nudges") > 0) WButton("+10 more", { onEdit(JSONObject().put("max_nudges", item.optInt("max_nudges") + 10)) })
             }
         }
         if (status == "countdown" && remaining != null)

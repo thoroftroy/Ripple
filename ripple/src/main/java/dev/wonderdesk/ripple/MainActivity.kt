@@ -232,7 +232,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         if (sessions.isEmpty() && state is LinkState.Connected) current = -1
     }
     val info = sessions.firstOrNull { it.id == current }
-    val terminal = remember(current, info != null) {
+    val terminal = remember(current, info != null, link.terminals[current]) {
         if (info != null) link.terminal(info.id, info.name, client).also { it.onState = { refresh++ } } else null
     }
     DisposableEffect(current) {
@@ -248,6 +248,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     var showMonitor by rememberSaveable(fp) { mutableStateOf(false) }
     val showUsage = remember { Store.showUsage(context) }
     val usageState by rememberUsage(link, connected, showUsage || showMonitor)
+    var eco by remember(link) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(link, connected) { if (connected) eco = withContext(Dispatchers.IO) { link.ecoState() } }
     val usage = usageState.usage
     val showPower = remember { Store.showPower(context) }
     val showFiles = remember { Store.showFiles(context) }
@@ -298,16 +300,19 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                     toast(r.fold({ "Locked ${link.computer.name}" }, { friendlyError(it.message, link.computer.name) }))
                 }
             } else null,
-            if (connected && showPower) WonderMenuItem("Eco mode (stay reachable, use less power)", WonderIcons.Bedtime) {
+            // Offer the one that applies: the computer says whether it is in eco mode (an older Ripple there can't, so both show).
+            if (connected && showPower && eco != true) WonderMenuItem("Eco mode (stay reachable, use less power)", WonderIcons.Bedtime) {
                 scope.launch {
                     val r = withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "power").put("action", "eco")) }
                     toast(r.fold({ "${link.computer.name} is in eco mode: screen off, low power, still reachable. Use “Leave eco mode” to go back." }, { friendlyError(it.message, link.computer.name) }))
+                    if (r.isSuccess) eco = true
                 }
             } else null,
-            if (connected && showPower) WonderMenuItem("Leave eco mode", WonderIcons.Bolt) {
+            if (connected && showPower && eco != false) WonderMenuItem(if (eco == null) "Leave eco mode (if it is in it)" else "Leave eco mode", WonderIcons.Bolt) {
                 scope.launch {
                     val r = withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "power").put("action", "eco_off")) }
                     toast(r.fold({ "${link.computer.name} is back to normal power" }, { friendlyError(it.message, link.computer.name) }))
+                    if (r.isSuccess) eco = false
                 }
             } else null,
             if (!connected && showPower) WonderMenuItem("Wake the computer", WonderIcons.Bolt) {
@@ -381,7 +386,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                         Banner(Modifier.align(Alignment.BottomCenter)) {
                             Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Text("This session has ended.", Modifier.weight(1f))
-                                WButton("Close", { link.dismiss(terminal.sessionId); current = -1 })
+                                // Only forgets it on this phone. It never closes anything on the computer.
+                                WButton("Close", { val id = terminal.sessionId; val alive = link.isRunning(id); link.forget(id); if (!alive) current = -1 })
                             }
                         }
                     }

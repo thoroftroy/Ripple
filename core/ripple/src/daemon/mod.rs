@@ -233,7 +233,16 @@ impl Daemon {
     }
 
     pub fn new_session(self: &Arc<Self>, name: Option<String>, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16) -> Result<Arc<Session>> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.new_session_as(None, name, cwd, command, cols, rows)
+    }
+
+    /// Starts a session, reusing `want` as its number when it is free (sessions restored after a restart keep their number,
+    /// so a phone that was showing session 3 finds the same session 3 again, not a different one or "ended").
+    pub fn new_session_as(self: &Arc<Self>, want: Option<u32>, name: Option<String>, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16) -> Result<Arc<Session>> {
+        let id = match want.filter(|w| *w > 0 && !self.sessions.lock().unwrap().contains_key(w)) {
+            Some(w) => { self.next_id.fetch_max(w + 1, Ordering::SeqCst); w }
+            None => self.next_id.fetch_add(1, Ordering::SeqCst),
+        };
         let shell = self.shell();
         let default_name = match &command {
             Some(c) => c.split_whitespace().next().unwrap_or("Terminal").rsplit('/').next().unwrap_or("Terminal").to_string(),
@@ -288,7 +297,7 @@ impl Daemon {
         }
         let live: Vec<(u32, Value)> = self.sessions.lock().unwrap().iter().map(|(id, s)| {
             let sum = s.summary();
-            (*id, json!({"name": s.name.lock().unwrap().clone(), "cwd": sum["cwd"], "command": s.command, "cols": sum["cols"], "rows": sum["rows"]}))
+            (*id, json!({"id": *id, "name": s.name.lock().unwrap().clone(), "cwd": sum["cwd"], "command": s.command, "cols": sum["cols"], "rows": sum["rows"]}))
         }).collect();
         {
             let mut saved = self.last_saved.lock().unwrap();
@@ -321,13 +330,17 @@ impl Daemon {
         }
         let Ok(raw) = std::fs::read(config_dir().join("sessions.json")) else { return };
         let Ok(list) = serde_json::from_slice::<Vec<Value>>(&raw) else { return };
+        // New sessions are numbered after every saved one, so a fresh session can never take a restored one's number.
+        let top = list.iter().filter_map(|v| v["id"].as_u64()).max().unwrap_or(0) as u32;
+        self.next_id.fetch_max(top + 1, Ordering::SeqCst);
         for v in list.iter().take(40) {
             let name = v["name"].as_str().map(String::from);
             let cwd = v["cwd"].as_str().map(String::from);
             let command = v["command"].as_str().map(String::from);
             let cols = v["cols"].as_u64().unwrap_or(100) as u16;
             let rows = v["rows"].as_u64().unwrap_or(30) as u16;
-            let _ = self.new_session(name, cwd, command, cols, rows);
+            let want = v["id"].as_u64().map(|i| i as u32);
+            let _ = self.new_session_as(want, name, cwd, command, cols, rows);
         }
     }
 
@@ -386,9 +399,10 @@ pub async fn run() -> Result<()> {
         }
     }
     let d = Daemon::load()?;
+    // Restore first: a phone that connects while sessions are still coming back would be told they had ended.
+    d.restore_sessions();
     server::serve_unix(d.clone(), &sock).await?;
     reach::start(d.clone()).await;
-    d.restore_sessions();
     // Background upkeep: quiet-session notifications.
     let me = d.clone();
     tokio::spawn(async move {

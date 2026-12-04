@@ -354,6 +354,8 @@ class MonitorPage(Gtk.Box):
         self.win = win
         self.set_border_width(12)
         self.busy = False
+        self.closed = False
+        self.on_count = None
         self.stats = Gtk.Label(label="Reading computer usage", xalign=0)
         self.pack_start(self.stats, False, False, 0)
         self.pack_start(Gtk.Label(label="Select sessions to monitor", xalign=0), False, False, 0)
@@ -408,8 +410,8 @@ class MonitorPage(Gtk.Box):
         self.words.set_placeholder_text("Keep it working: what to say to Claude (empty = keep polishing, do not be lazy)")
         self.pack_start(self.words, False, False, 0)
         row = Gtk.Box(spacing=8)
-        row.pack_start(Gtk.Label(label="Stop after this many messages"), False, False, 0)
-        self.max_nudges = Gtk.SpinButton.new_with_range(1, 500, 1)
+        row.pack_start(Gtk.Label(label="Stop after this many messages each (0 = no limit)"), False, False, 0)
+        self.max_nudges = Gtk.SpinButton.new_with_range(0, 100000, 1)
         self.max_nudges.set_value(20)
         row.pack_start(self.max_nudges, False, False, 0)
         row.pack_start(Gtk.Label(label="or this many hours (0 = no limit)"), False, False, 0)
@@ -440,6 +442,8 @@ class MonitorPage(Gtk.Box):
             row[0] = value
 
     def refresh(self):
+        if self.closed:
+            return False  # the view was closed: stop asking (the monitors themselves keep running in the daemon)
         if self.busy:
             return True
         self.busy = True
@@ -454,6 +458,8 @@ class MonitorPage(Gtk.Box):
 
     def show_data(self, data, error):
         self.busy = False
+        if self.closed:
+            return False
         if error:
             self.message.set_text("Could not read the monitor: " + error)
             return False
@@ -472,6 +478,8 @@ class MonitorPage(Gtk.Box):
             names = ", ".join("%s: %s" % (s["name"], s["status"]) for s in m.get("sessions", []))
             left = " (%ss)" % m["remaining"] if m.get("remaining") is not None else ""
             self.monitors.append([m["id"], "#%s  %s%s  %s" % (m["id"], m["status"], left, names)])
+        if self.on_count:
+            self.on_count(sum(1 for m in monitors.get("monitors", []) if m.get("status") in ("watching", "countdown")))
         return False
 
     def start(self, _button):
@@ -488,7 +496,8 @@ class MonitorPage(Gtk.Box):
         if run_command:
             text += "\n\nStart now: " + run_command
         if action == "nudge":
-            text += "\n\nWhen Claude has really finished, Ripple types your words to it and presses Enter, up to %d times. It never types while you are typing, and stops if Claude ignores it three times." % self.max_nudges.get_value_as_int()
+            n = self.max_nudges.get_value_as_int()
+            text += "\n\nWhen Claude has really finished, Ripple types your words to each selected session and presses Enter, %s. It never types while you are typing, and stops a session that ignores it three times." % ("until you stop it" if n == 0 else "up to %d times each" % n)
         elif action != "notify":
             text += " The selected action is real. There is a 30 second countdown before it runs."
         if self.mode.get_active_id() == "claude":
@@ -721,10 +730,35 @@ class Window(Gtk.ApplicationWindow):
         page = getattr(self, "monitor_page", None)
         if page is None:
             page = self.monitor_page = Gtk.ScrolledWindow()
-            page.add(MonitorPage(self))
-            self.nb.append_page(page, Gtk.Label(label="Monitor"))
+            view = page.view = MonitorPage(self)
+            page.add(view)
+            # Same tab look as the terminals: a title and a close button. Closing only hides this view; monitors keep running
+            # in the daemon and are stopped with "Cancel selected monitor".
+            label = Gtk.Label(label="Monitor")
+            close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+            close.get_style_context().add_class("tab-close")
+            close.set_relief(Gtk.ReliefStyle.NONE)
+            close.set_tooltip_text("Close the Monitor view (Ctrl+Shift+W). Running monitors keep going.")
+            close.connect("clicked", lambda *_: self.close_monitor())
+            box = Gtk.Box(spacing=6)
+            box.pack_start(label, True, True, 0)
+            box.pack_start(close, False, False, 0)
+            box.show_all()
+            view.on_count = lambda n: label.set_text("Monitor · %d running" % n if n else "Monitor")
+            self.nb.append_page(page, box)
+            self.nb.set_tab_reorderable(page, True)
             page.show_all()
         self.nb.set_current_page(self.nb.page_num(page))
+
+    def close_monitor(self):
+        page = getattr(self, "monitor_page", None)
+        if page is None:
+            return
+        page.view.closed = True
+        self.monitor_page = None
+        n = self.nb.page_num(page)
+        if n >= 0:
+            self.nb.remove_page(n)
 
     def current_tab(self):
         page = self.nb.get_current_page()
@@ -873,6 +907,9 @@ class Window(Gtk.ApplicationWindow):
                 return True
             if k in ("W", "w") and t:
                 self.close_tab(t)
+                return True
+            if k in ("W", "w") and getattr(self, "monitor_page", None) is not None and self.nb.get_nth_page(self.nb.get_current_page()) is self.monitor_page:
+                self.close_monitor()
                 return True
             if k in ("C", "c") and t:
                 t.term.copy_clipboard_format(Vte.Format.TEXT)

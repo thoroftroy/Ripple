@@ -124,6 +124,7 @@ fun PowerManagerScreen(onBack: () -> Unit) {
     var schedules by remember { mutableStateOf(PowerSchedules.all(context)) }
     var confirm by remember { mutableStateOf<Triple<Computer, String, String>?>(null) }
     var addFor by remember { mutableStateOf<Computer?>(null) }
+    var ecoTick by remember { mutableStateOf(0) }
     val toast: (String) -> Unit = { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
     // Look for every computer as soon as this screen opens, so each shows whether it is awake.
     LaunchedEffect(computers) { computers.forEach { runCatching { Ripple.link(it.fp)?.start() } } }
@@ -133,6 +134,7 @@ fun PowerManagerScreen(onBack: () -> Unit) {
             val r = withContext(Dispatchers.IO) { link?.ask(JSONObject().put("op", "power").put("action", action)) }
             if (r == null) { toast("Couldn't reach ${c.name}"); return@launch }
             r.onSuccess {
+                if (action == "eco" || action == "eco_off") { kotlinx.coroutines.delay(2500); ecoTick++ }
                 when (action) { "sleep" -> Store.setSleptAt(context, c.fp, System.currentTimeMillis()); "poweroff" -> Store.setPoweredOffAt(context, c.fp, System.currentTimeMillis()) }
                 toast(doneText)
             }.onFailure { toast(friendlyError(it.message, c.name)) }
@@ -146,6 +148,8 @@ fun PowerManagerScreen(onBack: () -> Unit) {
                 val st by (link?.state ?: kotlinx.coroutines.flow.MutableStateFlow<LinkState>(LinkState.Idle)).collectAsState()
                 val (text, dot) = statusLine(c, st)
                 val awake = st is LinkState.Connected
+                var eco by remember(c.fp) { mutableStateOf<Boolean?>(null) }
+                LaunchedEffect(c.fp, awake, ecoTick) { eco = if (awake) withContext(Dispatchers.IO) { link?.ecoState() } else null }
                 // Other computers of yours that are awake can wake this one when you are away from home.
                 val helpers = computers.filter { it.fp != c.fp && (Ripple.link(it.fp)?.state?.value is LinkState.Connected) }
                 Panel(title = c.name) {
@@ -168,7 +172,8 @@ fun PowerManagerScreen(onBack: () -> Unit) {
                             WButton("Restart", { confirm = Triple(c, "reboot", "Restart ${c.name}?") }, Modifier.weight(1f), icon = WonderIcons.Refresh, enabled = awake)
                             WButton("Shut down", { confirm = Triple(c, "poweroff", "Shut down ${c.name}?") }, Modifier.weight(1f), icon = WonderIcons.Close, kind = ButtonKind.Danger, enabled = awake)
                         }
-                        if (awake) WButton("Leave eco mode", { run(c, "eco_off", "${c.name} is back to normal power") }, Modifier.fillMaxWidth(), kind = ButtonKind.Plain)
+                        if (awake && eco != false) WButton(if (eco == true) "Leave eco mode" else "Leave eco mode (if it is in it)", { run(c, "eco_off", "${c.name} is back to normal power") }, Modifier.fillMaxWidth(), kind = ButtonKind.Plain)
+                        else if (awake) Text("Normal power (not in eco mode)", Modifier.fillMaxWidth().padding(8.dp), style = MaterialTheme.typography.bodySmall, color = wonderPalette().secondaryText)
                         else WButton("Try to connect", { link?.reconnectNow() }, Modifier.fillMaxWidth(), kind = ButtonKind.Plain, icon = WonderIcons.Refresh)
                     }
                     PanelDivider()

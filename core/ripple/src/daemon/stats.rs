@@ -152,6 +152,7 @@ pub async fn stats() -> Value {
     json!({
         "cpu": cpu.round(),
         "cores": cores,
+        "eco": eco_state(),
         "mem_total": mt,
         "mem_used": mt.saturating_sub(ma),
         "swap_total": st,
@@ -281,8 +282,8 @@ pub fn power(action: &str) -> Value {
         "screen_off" => ("sh", vec!["-c", "loginctl lock-session; sleep 1; (xset dpms force off || true) 2>/dev/null"]),
         // Eco mode: the computer stays on and reachable (so Ripple, files and sessions keep working) but draws far less power:
         // power-saver profile, screen off, brightness at the minimum. "eco_off" puts it back.
-        "eco" => ("sh", vec!["-c", "powerprofilesctl set power-saver 2>/dev/null; loginctl lock-session; sleep 1; (brightnessctl set 1% >/dev/null 2>&1 || true); (xset dpms force off || true) 2>/dev/null"]),
-        "eco_off" => ("sh", vec!["-c", "powerprofilesctl set balanced 2>/dev/null; (brightnessctl set 100% >/dev/null 2>&1 || true); (xset dpms force on || true) 2>/dev/null"]),
+        "eco" => return eco_on(),
+        "eco_off" => return eco_off(),
         _ => return json!({"error": "Unknown power action"}),
     };
     let notes = if matches!(action, "sleep" | "suspend" | "poweroff" | "shutdown") { arm_wake_on_lan() } else { vec![] };
@@ -294,3 +295,67 @@ pub fn power(action: &str) -> Value {
     });
     json!({"ok": true, "notes": notes})
 }
+
+// ----- Eco mode -----------------------------------------------------------------------------------------------------
+// The computer remembers that it is in eco mode, and what it was like before, in eco.json (so a daemon restart does not
+// forget). "Leave eco mode" puts back the power profile and brightness it had, instead of guessing "balanced, 100 %".
+
+fn eco_file() -> std::path::PathBuf { crate::daemon::config_dir().join("eco.json") }
+
+fn run_out(prog: &str, args: &[&str]) -> Option<String> {
+    let o = std::process::Command::new(prog).args(args).output().ok()?;
+    if !o.status.success() { return None; }
+    Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+fn power_profile() -> Option<String> { run_out("powerprofilesctl", &["get"]).filter(|s| !s.is_empty()) }
+
+/// Screen brightness in percent, from `brightnessctl -m` ("device,class,current,42%,max").
+fn brightness_pct() -> Option<u32> {
+    run_out("brightnessctl", &["-m"])?.lines().next()?.split(',').nth(3)?.trim_end_matches('%').parse().ok()
+}
+
+fn eco_saved() -> Option<Value> {
+    serde_json::from_slice::<Value>(&std::fs::read(eco_file()).ok()?).ok().filter(|v| v.is_object())
+}
+
+/// True / false when it can be told, null when it cannot (no saved state is "not in eco").
+pub fn eco_state() -> Value {
+    let Some(_) = eco_saved() else { return json!(false) };
+    match power_profile() {
+        // Someone moved it off power-saver by hand: it is no longer in eco mode.
+        Some(p) => json!(p == "power-saver"),
+        None => json!(true),
+    }
+}
+
+fn eco_on() -> Value {
+    if eco_saved().is_none() {
+        let before = json!({"profile": power_profile(), "brightness": brightness_pct(), "at": crate::util::now_secs()});
+        let _ = std::fs::write(eco_file(), serde_json::to_vec(&before).unwrap_or_default());
+    }
+    let can_profile = power_profile().is_some();
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(1500));
+        let _ = std::process::Command::new("sh").args(["-c", "powerprofilesctl set power-saver 2>/dev/null; loginctl lock-session; sleep 1; (brightnessctl set 1% >/dev/null 2>&1 || true); (xset dpms force off || true) 2>/dev/null"]).status();
+    });
+    let mut notes = vec![];
+    if !can_profile { notes.push("This computer has no power profiles (powerprofilesctl), so only the screen is dimmed and switched off.".to_string()); }
+    json!({"ok": true, "eco": true, "notes": notes})
+}
+
+fn eco_off() -> Value {
+    let saved = eco_saved();
+    let profile = saved.as_ref().and_then(|v| v["profile"].as_str().map(String::from)).filter(|p| p != "power-saver").unwrap_or_else(|| "balanced".into());
+    let bright = saved.as_ref().and_then(|v| v["brightness"].as_u64());
+    let _ = std::fs::remove_file(eco_file());
+    let mut cmd = format!("powerprofilesctl set {} 2>/dev/null; (xset dpms force on || true) 2>/dev/null", shell_word(&profile));
+    if let Some(b) = bright { cmd.push_str(&format!("; (brightnessctl set {}% >/dev/null 2>&1 || true)", b.clamp(5, 100))); }
+    let r = std::process::Command::new("sh").args(["-c", &cmd]).status();
+    let mut notes = vec![];
+    if saved.is_none() { notes.push("It was not in eco mode as far as Ripple knows; normal settings were applied anyway.".to_string()); }
+    if power_profile().is_some_and(|p| p != profile) { notes.push(format!("Could not switch the power profile back to {profile}.")); }
+    json!({"ok": r.is_ok(), "eco": false, "notes": notes})
+}
+
+fn shell_word(s: &str) -> String { s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect() }

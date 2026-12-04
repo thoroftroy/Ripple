@@ -12,7 +12,7 @@ static DOORBELL_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
 pub async fn start(d: Arc<Daemon>) {
     let port = d.cfg.read().unwrap().port;
-    match crate::tls::server_config(&d.id).and_then(|cfg| crate::net::endpoint(port, Some(cfg))) {
+    match crate::tls::server_config(&d.id).and_then(|cfg| crate::net::endpoint_with(port, Some(cfg), Some(&d.id.key_der))) {
         Ok(ep) => {
             *d.endpoint.lock().unwrap() = Some(ep.clone());
             tokio::spawn(super::server::serve_quic(d.clone(), ep));

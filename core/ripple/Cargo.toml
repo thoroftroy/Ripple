@@ -1,6 +1,6 @@
 [package]
 name = "ripple"
-version = "0.1.31"
+version = "0.1.32"
 edition = "2024"
 
 [dependencies]
@@ -13,6 +13,7 @@ gethostname = "1.1.0"
 hex = "0.4.3"
 hmac = "0.13.0"
 if-addrs = "0.15.0"
+ring = "0.17"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = "0.14.10"
 rustls = { version = "0.23.46", default-features = false, features = ["logging", "ring", "std", "tls12"] }

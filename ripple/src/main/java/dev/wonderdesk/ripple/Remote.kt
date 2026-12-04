@@ -99,6 +99,21 @@ class Link(var computer: Computer) {
         scope.launch { runCatching { request(JSONObject().put("op", "kill").put("id", id)) } }
     }
 
+    /** Hides a session the phone believes has ended, without asking the computer to close anything. If the computer still
+     *  lists it as running (it was only out of reach for a moment, or was being restored after a restart), it comes back
+     *  as a fresh terminal instead: closing must never kill a session that is still alive on the computer. */
+    fun forget(id: Int) {
+        if (sessions.value.any { it.id == id }) { closeTerminal(id); return }
+        dismissed.value = dismissed.value + id
+        closeTerminal(id)
+    }
+
+    /** Whether the computer is in eco mode: true or false, or null when it can't tell (an older Ripple on the computer). Blocking. */
+    fun ecoState(): Boolean? = runCatching { request(JSONObject().put("op", "stats")).let { if (it.has("eco") && !it.isNull("eco")) it.getBoolean("eco") else null } }.getOrNull()
+
+    /** True when the computer's live list still has this session. */
+    fun isRunning(id: Int) = sessions.value.any { it.id == id }
+
     fun visibleSessions(): List<SessionInfo> = sessions.value.filter { it.id !in dismissed.value }
     val terminals = mutableStateMapOf<Int, RemoteTerminal>()
     @Volatile var handle = 0L
@@ -204,7 +219,12 @@ class Link(var computer: Computer) {
             if (f.isEmpty() || f[0] != Native.KIND_JSON) continue
             val ev = runCatching { JSONObject(String(f, 1, f.size - 1)) }.getOrNull() ?: continue
             when (ev.optString("event")) {
-                "sessions" -> ev.optJSONArray("sessions")?.let { sessions.value = parse(it); dismissed.value = dismissed.value.filter { d -> sessions.value.any { it.id == d } }.toSet() }
+                "sessions" -> ev.optJSONArray("sessions")?.let {
+                    sessions.value = parse(it); dismissed.value = dismissed.value.filter { d -> sessions.value.any { it.id == d } }.toSet()
+                    // A terminal marked ended whose session is listed again (the computer finished restoring it): start it afresh.
+                    val live = sessions.value.map { s -> s.id }.toSet()
+                    Ripple.main.post { terminals.filterValues { t -> t.isEnded && t.sessionId in live }.keys.forEach { id -> closeTerminal(id) } }
+                }
                 "clip" -> if (ev.optString("from") != "phone") ClipSync.fromComputer(Ripple.app, ev.optString("text"))
                 "ended" -> {
                     val id = ev.optInt("session")
@@ -222,7 +242,11 @@ class Link(var computer: Computer) {
     fun request(req: JSONObject): JSONObject {
         val h = handle
         if (h == 0L) throw RuntimeException("Not connected to ${computer.name}")
-        return JSONObject(Native.request(h, req.toString()))
+        // A quick request that gets no answer means the connection died without saying so (the computer restarted Ripple,
+        // slept, or the network changed). Reconnect then, instead of waiting out the one minute idle timeout with a frozen screen.
+        val slowOk = req.optString("op") in setOf("thumb", "monitor_start", "power")
+        val watchdog = if (slowOk) null else Watchdog.schedule({ if (handle == h) reconnectNow() }, 12, java.util.concurrent.TimeUnit.SECONDS)
+        try { return JSONObject(Native.request(h, req.toString())) } finally { watchdog?.cancel(false) }
     }
 
     /** Opens (or returns) the terminal for a session. Main thread. */
@@ -280,6 +304,8 @@ object DelegateHolder {
     }
 }
 
+private val Watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "ripple-watchdog").apply { isDaemon = true } }
+
 /** One session on the computer, shown in a terminal on the phone. */
 class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val client: ProxyClient) {
     private val stream = AtomicLong(0)
@@ -287,6 +313,7 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
     @Volatile var rows = 24
     @Volatile var isEnded = false
     @Volatile var connected = false
+    @Volatile private var attachTries = 0
     private var reader: Thread? = null
     var onState: (() -> Unit)? = null
     /** Keys typed while the connection is coming back; sent as soon as it is. */
@@ -328,16 +355,29 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
         override fun close() { detachStream() }
     }, Store.scrollback(Ripple.app), client)
 
+    /** The connection the current stream belongs to. */
+    @Volatile private var streamHandle = 0L
+
     fun attach(h: Long) {
-        if (isEnded || stream.get() != 0L) return
+        if (isEnded) return
+        // A stream from a connection that has since been replaced is dead even if its reader has not noticed yet:
+        // let it go, or this terminal would never be attached again after a reconnect.
+        if (stream.get() != 0L && streamHandle != h) detachStream()
+        if (stream.get() != 0L) return
         reader = Thread({
             val s = try {
                 Native.open(h, JSONObject().put("op", "attach").put("id", sessionId).put("cols", cols).put("rows", rows).put("history", true).toString())
             } catch (e: RuntimeException) {
-                if (e.message?.contains("ended") == true) Ripple.main.post { ended(0) }
+                if (e.message?.contains("ended") == true) {
+                    // The computer may still be restoring its sessions after a restart. Only believe "ended" once the session
+                    // is also gone from the computer's live list; otherwise try again shortly.
+                    if (link.isRunning(sessionId) && attachTries++ < 8) Ripple.main.postDelayed({ if (!isEnded && link.handle == h && Ripple.onScreen) attach(h) }, 1_500)
+                    else Ripple.main.post { ended(0) }
+                }
                 return@Thread
             }
-            stream.set(s)
+            stream.set(s); streamHandle = h
+            attachTries = 0
             // Ripple left the screen while this was connecting: let it go again straight away.
             if (!Ripple.onScreen) { detachStream(); return@Thread }
             connected = true
@@ -370,7 +410,12 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
                 }
             }
             // Only the current stream says it is gone: a stream let go when Ripple left the screen may finish after its replacement started.
-            if (stream.compareAndSet(s, 0)) { connected = false; Ripple.main.post { onState?.invoke() } }
+            if (stream.compareAndSet(s, 0)) {
+                connected = false
+                Ripple.main.post { onState?.invoke() }
+                // The stream dropped while the link is (or comes back) up: attach again on the current connection.
+                Ripple.main.postDelayed({ val now = link.handle; if (!isEnded && now != 0L && Ripple.onScreen && stream.get() == 0L) attach(now) }, 1_000)
+            }
         }, "ripple-term-$sessionId").apply { isDaemon = true; start() }
     }
 

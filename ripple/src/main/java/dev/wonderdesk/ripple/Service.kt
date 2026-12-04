@@ -101,7 +101,10 @@ class RippleService : Service() {
         // for "did not call startForeground in time". That includes the stop request, which must also start with it.
         Notifier.channels(this)
         goForeground("your computer")
+        starting = false
         runCatching { Ripple.init(this) }
+        // Ripple was reopened before Android got round to starting this: stop now that it is safe to.
+        if (stopWanted) { stopWanted = false; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return START_NOT_STICKY }
         if (intent?.action == "stop") {
             runCatching { Ripple.active().forEach { it.stop() } }
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -159,11 +162,18 @@ class RippleService : Service() {
     }
 
     companion object {
+        @Volatile private var starting = false
+        @Volatile private var stopWanted = false
         fun start(c: Context) {
             if (!Store.stayConnected(c)) return
-            runCatching { c.startForegroundService(Intent(c, RippleService::class.java)) }
+            stopWanted = false
+            runCatching { c.startForegroundService(Intent(c, RippleService::class.java)); starting = true }
         }
-        fun stop(c: Context) { c.stopService(Intent(c, RippleService::class.java)) }
+        /** Stopping a service that was asked to start but has not called startForeground yet makes Android crash the app
+         *  ("did not then call startForeground"), which happened when Ripple was closed and reopened quickly. */
+        fun stop(c: Context) {
+            if (starting) stopWanted = true else c.stopService(Intent(c, RippleService::class.java))
+        }
     }
 }
 

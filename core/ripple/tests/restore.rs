@@ -47,6 +47,19 @@ async fn stopped_sessions_survive_a_shutdown_but_closed_ones_do_not() {
     assert!(names.contains(&"C2 - Wonder".to_string()), "{names:?}");
     assert!(!names.contains(&"Closed".to_string()), "a session closed on purpose would come back: {names:?}");
     assert!(!names.contains(&"Exited".to_string()), "a program that finished normally would come back: {names:?}");
+
+    // After a restart the restored sessions keep their numbers: a phone still showing "C2 - Wonder" as session N must find
+    // that same session as N, not "That session has ended" (and closing it there must not kill a different one).
+    let (bugs_id, keep_id) = (bugs.id, keep.id);
     keep.kill();
+    wait_ended(&d, keep_id).await;
+    let d2 = Daemon::load().unwrap();
+    d2.restore_sessions();
+    let restored = d2.session(keep_id).expect("restored session lost its number");
+    assert_eq!(restored.display_name(), "C2 - Wonder");
+    assert_eq!(d2.session(bugs_id).map(|s| s.display_name()), Some("C1-bugs".to_string()));
+    let fresh = d2.new_session(None, Some("/tmp".into()), None, 80, 24).unwrap();
+    assert!(fresh.id > keep_id && fresh.id > bugs_id, "a new session took a restored session's number");
+    for id in [keep_id, bugs_id, fresh.id] { if let Some(s) = d2.session(id) { d2.mark_closed(id); s.kill(); } }
     let _ = std::fs::remove_dir_all(&dir);
 }
