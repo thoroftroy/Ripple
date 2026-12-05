@@ -31,6 +31,22 @@ object Notifier {
         nm.createNotificationChannel(NotificationChannel(CH_LINK, "Staying connected", NotificationManager.IMPORTANCE_MIN).apply { description = "Shown while Ripple keeps a connection open in the background" })
     }
 
+    private const val CH_LOST = "lost"
+    private fun lostId(link: Link) = 5000 + (link.computer.fp.hashCode() and 0xfff)
+
+    /** A working connection dropped and couldn't be got back while Ripple was closed: say so, and why. */
+    fun lost(c: Context, link: Link) {
+        val nm = c.getSystemService(NotificationManager::class.java)
+        if (nm.getNotificationChannel(CH_LOST) == null)
+            nm.createNotificationChannel(NotificationChannel(CH_LOST, "Lost connection", NotificationManager.IMPORTANCE_DEFAULT).apply { description = "A computer that was connected dropped off, and why" })
+        val (title, detail) = Presence.explain(link.computer, link.lastError, link.lostAt)
+        val open = PendingIntent.getActivity(c, lostId(link), Intent(c, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("computer", link.computer.fp),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        runCatching { nm.notify(lostId(link), Notification.Builder(c, CH_LOST).setSmallIcon(R.drawable.ic_stat_ripple).setContentTitle(title).setContentText(detail)
+            .setStyle(Notification.BigTextStyle().bigText("$detail Ripple keeps trying and clears this when it's back.")).setContentIntent(open).setAutoCancel(true).build()) }
+    }
+    fun clearLost(c: Context, link: Link) { runCatching { c.getSystemService(NotificationManager::class.java).cancel(lostId(link)) } }
+
     fun openSession(c: Context, fp: String, session: Int): PendingIntent {
         val i = Intent(c, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             .putExtra("computer", fp).putExtra("session", session)

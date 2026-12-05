@@ -260,7 +260,12 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     val subtitle = when (val s = state) {
         is LinkState.Connected -> s.via.replaceFirstChar { it.uppercase() }
         is LinkState.Connecting -> s.step
-        is LinkState.Offline -> if (Store.sleptAt(context, link.computer.fp) > 0) "Asleep" else "Not reachable"
+        is LinkState.Offline -> when {
+            Presence.phoneOffline() -> "Phone offline"
+            Store.sleptAt(context, link.computer.fp) > 0 -> "Asleep"
+            link.lostAt > 0 -> "Connection lost"
+            else -> "Not reachable"
+        }
         LinkState.Idle -> null
     }
     // The scene shows the link: lively teal when connected, an amber pulse while it looks for the computer, grey and still when the
@@ -334,7 +339,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                         Icon(WonderIcons.Warning, null, tint = wonderPalette().warning)
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
-                            val why = remember(s) { Presence.explain(link.computer) }
+                            val why = remember(s) { Presence.explain(link.computer, s.message, link.lostAt) }
                             Text(why.first, style = MaterialTheme.typography.titleSmall)
                             Text(why.second, style = MaterialTheme.typography.bodySmall, color = wonderPalette().secondaryText)
                             Text(if (left > 0) "Trying again in ${left}s" else "Trying again…", style = MaterialTheme.typography.bodySmall, color = wonderPalette().secondaryText)

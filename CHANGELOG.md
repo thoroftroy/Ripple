@@ -1,5 +1,10 @@
 # Ripple changelog
 
+## v0.8.1
+
+- **Ripple says why a computer is offline.** The computer's screen and the list now tell apart: this phone is offline, the computer was put to sleep or shut down from the phone, the relay that finds it away from home didn't answer, nothing answered on your network, or a working connection dropped (with the time it dropped)
+- When a connected computer drops off while Ripple is closed and can't be reached again, a notification says so and why. It clears itself when the computer is back
+
 ## v0.8.0
 
 - **Keep it working, with no count limit.** The Monitor has a No limit choice, so it keeps sending your words until you stop it. Every selected session now gets its own message when it is ready, one session finishing no longer stops the others, and Send now sends to all of them

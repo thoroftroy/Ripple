@@ -88,6 +88,12 @@ object Ripple {
 /** A live connection to one computer that reconnects by itself and keeps its terminals attached. */
 class Link(var computer: Computer) {
     val state = MutableStateFlow<LinkState>(LinkState.Idle)
+    /** When a working connection dropped without being asked to (0 while connected or never connected). */
+    @Volatile var lostAt = 0L
+    /** The last reason a connection attempt gave, for "why is it offline". */
+    @Volatile var lastError = ""
+    @Volatile private var toldLost = false
+    @Volatile private var userReconnect = false
     val sessions = MutableStateFlow<List<SessionInfo>>(emptyList())
     /** Sessions you ended or closed. The computer may keep listing a finished session for a while; these are hidden from the tabs. */
     val dismissed = MutableStateFlow<Set<Int>>(emptySet())
@@ -149,6 +155,7 @@ class Link(var computer: Computer) {
         val h = handle
         if (h != 0L) {
             // Closing makes the watch loop return, which reconnects straight away.
+            userReconnect = true
             scope.launch { runCatching { Native.close(h) } }
         } else wake.trySend(Unit)
     }
@@ -170,12 +177,17 @@ class Link(var computer: Computer) {
                 val screen = screenOn()
                 val cap = when { attempt <= 3 -> if (screen) 30 else 300; attempt <= 8 -> if (screen) 120 else 600; else -> if (screen) 900 else 1800 }
                 val wait = minOf(cap, 2 shl minOf(attempt, 8)).toLong()
+                lastError = e.message ?: ""
                 state.value = LinkState.Offline(e.message ?: "Couldn't connect", System.currentTimeMillis() + wait * 1000)
+                // A connection that was working dropped and can't be got back: tell the person (once per drop) if they're not looking at Ripple.
+                if (lostAt > 0 && !toldLost && !Ripple.onScreen) { toldLost = true; runCatching { Notifier.lost(Ripple.app, this@Link) } }
                 if (kotlinx.coroutines.withTimeoutOrNull(wait * 1000) { wake.receive() } != null) attempt = 0
                 continue
             }
             handle = h
             attempt = 0
+            lostAt = 0; lastError = ""
+            if (toldLost) { toldLost = false; runCatching { Notifier.clearLost(Ripple.app, this@Link) } }
             val via = runCatching { JSONObject(Native.connInfo(h)).optString("via") }.getOrDefault("")
             state.value = LinkState.Connected(via)
             Store.setSeenAt(Ripple.app, computer.fp, System.currentTimeMillis()); Store.setSleptAt(Ripple.app, computer.fp, 0L)
@@ -186,7 +198,11 @@ class Link(var computer: Computer) {
             Store.setSeenAt(Ripple.app, computer.fp, System.currentTimeMillis())
             runCatching { Native.close(h) }
             terminals.values.forEach { it.detachStream() }
-            if (wanted) state.value = LinkState.Connecting("Connection lost. Reconnecting…", 1)
+            if (wanted) {
+                if (!userReconnect) lostAt = System.currentTimeMillis()
+                userReconnect = false
+                state.value = LinkState.Connecting("Connection lost. Reconnecting…", 1)
+            }
             delay(400)
         }
     }
@@ -445,17 +461,31 @@ object Presence {
     private fun ago(ms: Long): String { val m = ms / 60_000; return when { m < 1 -> "a moment ago"; m < 60 -> "$m min ago"; m < 48 * 60 -> "${m / 60} h ago"; else -> "${m / 1440} days ago" } }
     private fun clock(t: Long) = android.text.format.DateFormat.getTimeFormat(Ripple.app).format(java.util.Date(t))
 
-    /** Headline and detail for an offline computer. */
-    fun explain(c: Computer): Pair<String, String> {
+    /** True when the phone itself has no working internet or local network. */
+    fun phoneOffline(): Boolean = runCatching {
+        val cm = Ripple.app.getSystemService(android.net.ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+        caps == null || !(caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) || caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET))
+    }.getOrDefault(false)
+
+    /** Headline and detail for an offline computer: the most likely reason first. [error] is the last attempt's message, [lostAt] when a working connection dropped. */
+    fun explain(c: Computer, error: String = "", lostAt: Long = 0L): Pair<String, String> {
         val slept = Store.sleptAt(Ripple.app, c.fp); val seen = Store.seenAt(Ripple.app, c.fp); val now = System.currentTimeMillis()
+        val off = Store.poweredOffAt(Ripple.app, c.fp)
         return when {
+            phoneOffline() -> "This phone is offline" to "Ripple can't reach ${c.name} until the phone has Wi-Fi or mobile data again. It reconnects by itself."
+            off > 0 && now - off < 24 * 3600_000L -> "${c.name} was shut down" to "Shut down from this phone at ${clock(off)}. Press its power button to turn it on."
             slept > 0 && now - slept < 24 * 3600_000L -> "${c.name} is asleep" to "Put to sleep from this phone at ${clock(slept)}. Tap Wake while you are on the same network, or press its power button."
+            error.contains("doorbell relay", true) -> "Can't reach the relay" to "This phone is online, but the relay that finds ${c.name} away from home didn't answer. On the same Wi-Fi it still connects directly."
+            lostAt > 0 -> "Lost the connection to ${c.name}" to "It dropped at ${clock(lostAt)}. ${c.name} may have gone to sleep, lost its network, or restarted Ripple."
+            error.contains("Is Ripple running there", true) -> "${c.name} didn't answer" to "Nothing answered on your network. It may be asleep or off, or Ripple isn't running on it."
             seen > 0 -> "${c.name} isn't reachable" to "It may be asleep, shut down or off the network. Last seen ${ago(now - seen)}."
             else -> "${c.name} isn't reachable" to "It may be asleep, shut down or off the network."
         }
     }
     fun short(c: Computer): String {
         val slept = Store.sleptAt(Ripple.app, c.fp); val seen = Store.seenAt(Ripple.app, c.fp); val now = System.currentTimeMillis()
+        if (phoneOffline()) return "This phone is offline"
         return if (slept > 0 && now - slept < 24 * 3600_000L) "Asleep since ${clock(slept)}" else if (seen > 0) "Not reachable · last seen ${ago(now - seen)}" else "Not reachable"
     }
 }
