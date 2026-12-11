@@ -174,6 +174,7 @@ where
             None => err("That session has ended"),
         },
         "attach" => return attach(d, req, r, w).await,
+        "screen" => return super::screen::serve(d, req, r, w).await,
         "watch" => return watch(d, peer, r, w).await,
         "pair" => pair(&d, &peer, &req).await,
         "pair_code" => {
@@ -274,6 +275,9 @@ fn set_config(d: &Arc<Daemon>, req: &Value) -> Value {
         }
         if let Some(v) = req["restore_sessions"].as_bool() {
             c.restore_sessions = v;
+        }
+        if let Some(v) = req["remote_desktop"].as_bool() {
+            c.remote_desktop = v;
         }
         if let Some(v) = req["clipboard_sync"].as_bool() {
             c.clipboard_sync = v;

@@ -64,6 +64,8 @@ object Store {
     fun setAutoSuggestions(c: Context, v: Boolean) = prefs(c).edit().putBoolean("auto_suggestions", v).apply()
     fun extraKeys(c: Context) = prefs(c).getBoolean("extra_keys", true)
     fun setExtraKeys(c: Context, v: Boolean) = prefs(c).edit().putBoolean("extra_keys", v).apply()
+    fun desktopTrackpad(c: Context) = prefs(c).getBoolean("desktop_trackpad", false)
+    fun setDesktopTrackpad(c: Context, v: Boolean) = prefs(c).edit().putBoolean("desktop_trackpad", v).apply()
     fun clipSync(c: Context) = prefs(c).getBoolean("clip_sync", true)
     fun setClipSync(c: Context, v: Boolean) = prefs(c).edit().putBoolean("clip_sync", v).apply()
     fun showFiles(c: Context) = prefs(c).getBoolean("show_files", true)

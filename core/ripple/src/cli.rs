@@ -575,7 +575,7 @@ async fn config_cmd(rest: Vec<String>) -> Result<i32> {
         let key = rest[0].as_str();
         let val = rest[1..].join(" ");
         let v: Value = match key {
-            "doorbell_enabled" | "upnp" | "auto_update" => json!(matches!(val.as_str(), "on" | "true" | "yes" | "1")),
+            "doorbell_enabled" | "upnp" | "auto_update" | "remote_desktop" | "clipboard_sync" | "follow_phone_look" | "restore_sessions" => json!(matches!(val.as_str(), "on" | "true" | "yes" | "1")),
             "notify_quiet_secs" | "port" => json!(val.parse::<u64>()?),
             "extra_addresses" => json!(val.split(',').map(|s| s.trim()).collect::<Vec<_>>()),
             _ => json!(val),

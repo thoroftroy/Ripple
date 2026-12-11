@@ -51,6 +51,7 @@ sealed class Screen {
     data class Remote(val fp: String, val session: Int = -1) : Screen()
     data class Files(val fp: String, val path: String = "") : Screen()
     data class Notepads(val fp: String) : Screen()
+    data class Desktop(val fp: String) : Screen()
     data object Phone : Screen()
     data object Power : Screen()
 }
@@ -125,6 +126,7 @@ class MainActivity : WonderActivity() {
             is Screen.Remote -> RemoteScreen(s.fp, s.session, open = { screen = it })
             is Screen.Files -> FilesScreen(s.fp, s.path, onBack = { screen = Screen.Remote(s.fp) })
             is Screen.Notepads -> NotepadsScreen(s.fp, onBack = { screen = Screen.Remote(s.fp) })
+            is Screen.Desktop -> DesktopScreen(s.fp, onBack = { screen = Screen.Remote(s.fp) })
             Screen.Phone -> PhoneShellScreen(onBack = { screen = Screen.Home })
             Screen.Power -> PowerManagerScreen(onBack = { screen = Screen.Home })
         }
@@ -297,6 +299,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             info?.let { WonderMenuItem("End session", WonderIcons.Close, danger = true) { link.dismiss(it.id) } },
             if (connected) WonderMenuItem("Computer usage", WonderIcons.Speed) { if (usage != null) showStats = true else toast(if (usageState.old) friendlyError("unknown request", link.computer.name) else "Reading the computer…") } else null,
             if (connected && Store.clipSync(context)) WonderMenuItem("Clipboard history", WonderIcons.ContentPaste) { clips = true } else null,
+            if (connected) WonderMenuItem("Remote desktop (see and control the screen)", WonderIcons.Cast) { open(Screen.Desktop(fp)) } else null,
             WonderMenuItem("Notepads (with Scribble)", WonderIcons.Notes) { open(Screen.Notepads(fp)) },
             if (connected && showPower) WonderMenuItem("Sleep the computer", WonderIcons.Bedtime) { confirmSleep = true } else null,
             if (connected && showPower) WonderMenuItem("Lock the computer", WonderIcons.Lock) {

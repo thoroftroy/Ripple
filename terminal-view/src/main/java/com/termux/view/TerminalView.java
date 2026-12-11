@@ -289,6 +289,48 @@ public final class TerminalView extends View {
         return mShowKeyboardSuggestions || (mAutoKeyboardSuggestions && mEmulator != null && mEmulator.isAlternateBufferActive());
     }
 
+    /* Runaway Enter guard. A keyboard that gets reset while a full screen app switches screens can keep re-sending its
+     * last text, which showed up as Enter pressed over and over until the terminal was unusable. No person presses Enter
+     * more than six times in one second: past that, Enters are dropped for two seconds and the keyboard is reset. */
+    private final long[] mEnterTimes = new long[7];
+    private int mEnterIndex = 0;
+    private long mEnterBlockedUntil = 0;
+    private long mLastInputRestart = 0;
+    private boolean mRestartPending = false;
+    private boolean mEnterGuardOff = false;
+
+    /** Returns false when this Enter is part of a runaway burst and must not reach the computer. */
+    private boolean allowEnter() {
+        long now = SystemClock.uptimeMillis();
+        if (now < mEnterBlockedUntil) return false;
+        mEnterTimes[mEnterIndex] = now;
+        mEnterIndex = (mEnterIndex + 1) % mEnterTimes.length;
+        long oldest = mEnterTimes[mEnterIndex];
+        if (oldest != 0 && now - oldest < 1000) {
+            mEnterBlockedUntil = now + 2000;
+            java.util.Arrays.fill(mEnterTimes, 0);
+            post(() -> {
+                android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.restartInput(this);
+            });
+            return false;
+        }
+        return true;
+    }
+
+    /** Resets the keyboard at most once a second, so screen switches can't set off a reset loop. */
+    private void restartInputThrottled() {
+        if (mRestartPending) return;
+        long wait = Math.max(0, 1000 - (SystemClock.uptimeMillis() - mLastInputRestart));
+        mRestartPending = true;
+        postDelayed(() -> {
+            mRestartPending = false;
+            mLastInputRestart = SystemClock.uptimeMillis();
+            android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.restartInput(this);
+        }, wait);
+    }
+
     /**
      * Sets whether terminal view key logging is enabled or not.
      *
@@ -383,9 +425,10 @@ public final class TerminalView extends View {
                 }
                 super.commitText(text, newCursorPosition);
 
-                if (mEmulator == null) return true;
-
                 Editable content = getEditable();
+                // Nothing to type into yet: drop it, or it would be sent again with every later keystroke.
+                if (mEmulator == null) { content.clear(); return true; }
+
                 sendTextToTerminal(content);
                 content.clear();
                 return true;
@@ -405,6 +448,13 @@ public final class TerminalView extends View {
             void sendTextToTerminal(CharSequence text) {
                 stopTextSelectionMode();
                 final int textLengthInChars = text.length();
+                // Pasted text from the keyboard's clipboard arrives in one go and may hold many lines: that is one action, not a burst.
+                if (textLengthInChars > 1) { for (int k = 0; k < textLengthInChars; k++) if (text.charAt(k) == '\n') { if (!allowEnter()) return; break; } }
+                mEnterGuardOff = textLengthInChars > 1;
+                try { sendChars(text, textLengthInChars); } finally { mEnterGuardOff = false; }
+            }
+
+            void sendChars(CharSequence text, int textLengthInChars) {
                 for (int i = 0; i < textLengthInChars; i++) {
                     char firstChar = text.charAt(i);
                     int codePoint;
@@ -486,7 +536,7 @@ public final class TerminalView extends View {
             boolean alt = mEmulator.isAlternateBufferActive();
             if (alt != mLastAltScreen) {
                 mLastAltScreen = alt;
-                post(() -> { android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE); if (imm != null) imm.restartInput(this); });
+                restartInputThrottled();
             }
         }
 
@@ -882,6 +932,7 @@ public final class TerminalView extends View {
         }
 
         if (mTermSession == null) return;
+        if (codePoint == '\r' && !mEnterGuardOff && !allowEnter()) return;
 
         // Ensure cursor is shown when a key is pressed down like long hold on (arrow) keys
         if (mEmulator != null)
@@ -942,6 +993,7 @@ public final class TerminalView extends View {
 
     /** Input the specified keyCode if applicable and return if the input was consumed. */
     public boolean handleKeyCode(int keyCode, int keyMod) {
+        if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) && !allowEnter()) return true;
         // Ensure cursor is shown when a key is pressed down like long hold on (arrow) keys
         if (mEmulator != null)
             mEmulator.setCursorBlinkState(true);

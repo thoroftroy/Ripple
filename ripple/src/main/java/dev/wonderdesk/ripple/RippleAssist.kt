@@ -139,7 +139,7 @@ class QuickNoteActivity : Activity() {
         }
         Thread {
             val name = "Quick note " + SimpleDateFormat("yyyy-MM-dd HH.mm", Locale.US).format(Date())
-            val remote = Store.quickRemote(this).ifBlank { (comp.home.ifBlank { "~" }) + "/Notes" }
+            val remote = Store.quickRemote(this).ifBlank { NoteLinks.defaultRemote(comp.home) }
             val n = runCatching { NoteLinks.create(this, comp.fp, name, NoteLinks.defaultFolder(), remote) }.getOrNull()
             runOnUiThread {
                 if (n == null || !NoteLinks.openInScribble(this, n)) android.widget.Toast.makeText(this, "Couldn't open the new note", android.widget.Toast.LENGTH_LONG).show()

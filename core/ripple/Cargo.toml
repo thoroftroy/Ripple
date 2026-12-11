@@ -1,6 +1,6 @@
 [package]
 name = "ripple"
-version = "0.1.32"
+version = "0.1.33"
 edition = "2024"
 
 [dependencies]
@@ -31,3 +31,5 @@ libc = "0.2.191"
 nix = { version = "0.32.0", features = ["term", "process", "signal", "fs", "ioctl", "user"] }
 qrcode = "0.14.1"
 vt100 = "0.18.1"
+x11rb = { version = "0.13.2", default-features = false, features = ["xtest", "randr"] }
+x11rb-protocol = "0.13.2"

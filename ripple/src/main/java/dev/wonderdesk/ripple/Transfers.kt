@@ -121,7 +121,7 @@ object Transfers {
     }
 
     /** Sends a phone file to the computer (into `destDir`, or the shared Ripple folder). Returns where it was saved. */
-    fun upload(c: Context, fp: String, uri: Uri, destDir: String?, onProgress: ((String, Int) -> Unit)? = null, notify: Boolean = true): String {
+    fun upload(c: Context, fp: String, uri: Uri, destDir: String?, onProgress: ((String, Int) -> Unit)? = null, notify: Boolean = true, overwrite: Boolean = false): String {
         val (name, size) = displayName(c, uri)
         val id = (uri.hashCode() and 0xffff) + 9000
         try {
@@ -130,6 +130,7 @@ object Transfers {
             val prog = Progress(size)
             val req = JSONObject().put("op", "put").put("name", name).put("size", size)
             if (!destDir.isNullOrBlank()) req.put("path", destDir.trimEnd('/') + "/" + name)
+            if (overwrite) req.put("overwrite", true)
             val r = c.contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
                 Native.upload(h, pfd.fd, req.toString()) { s ->
                     if (s.startsWith("progress:")) {

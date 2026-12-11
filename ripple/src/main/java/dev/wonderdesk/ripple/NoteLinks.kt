@@ -27,15 +27,15 @@ import java.io.File
  * on a computer. Whichever side changed is copied to the other; if both changed, the phone's version wins and the computer's is
  * kept next to it so nothing is lost.
  */
-data class NoteLink(val id: String, val fp: String, val name: String, val local: String, val remoteDir: String, val pushed: Long = 0L, val remoteStamp: Long = 0L) {
+data class NoteLink(val id: String, val fp: String, val name: String, val local: String, val remoteDir: String, val pushed: Long = 0L, val remoteStamp: Long = 0L, val tidied: Boolean = false) {
     val file: File get() = File(local)
-    fun toJson() = JSONObject().put("id", id).put("fp", fp).put("name", name).put("local", local).put("remoteDir", remoteDir).put("pushed", pushed).put("remoteStamp", remoteStamp)
+    fun toJson() = JSONObject().put("id", id).put("fp", fp).put("name", name).put("local", local).put("remoteDir", remoteDir).put("pushed", pushed).put("remoteStamp", remoteStamp).put("tidied", tidied)
 }
 
 object NoteLinks {
     private fun prefs(c: Context) = c.getSharedPreferences("note_links", Context.MODE_PRIVATE)
     @Synchronized fun all(c: Context): List<NoteLink> = runCatching {
-        val a = JSONArray(prefs(c).getString("links", "[]")); (0 until a.length()).map { i -> a.getJSONObject(i).let { NoteLink(it.getString("id"), it.getString("fp"), it.getString("name"), it.getString("local"), it.getString("remoteDir"), it.optLong("pushed"), it.optLong("remoteStamp")) } }
+        val a = JSONArray(prefs(c).getString("links", "[]")); (0 until a.length()).map { i -> a.getJSONObject(i).let { NoteLink(it.getString("id"), it.getString("fp"), it.getString("name"), it.getString("local"), it.getString("remoteDir"), it.optLong("pushed"), it.optLong("remoteStamp"), it.optBoolean("tidied")) } }
     }.getOrDefault(emptyList())
     @Synchronized private fun save(c: Context, l: List<NoteLink>) = prefs(c).edit().putString("links", JSONArray(l.map { it.toJson() }).toString()).apply()
     @Synchronized fun add(c: Context, n: NoteLink) = save(c, all(c) + n)
@@ -43,6 +43,10 @@ object NoteLinks {
     @Synchronized private fun update(c: Context, n: NoteLink) = save(c, all(c).map { if (it.id == n.id) n else it })
 
     fun defaultFolder() = File(android.os.Environment.getExternalStorageDirectory(), "Documents/Ripple Notes").path
+    /** Where notes go on the computer unless you pick a folder: inside Ripple's own folder, next to everything else Ripple keeps there. */
+    fun defaultRemote(home: String) = home.ifBlank { "~" }.trimEnd('/') + "/Ripple/notes"
+    private fun oldDefaultRemote(home: String) = home.ifBlank { "~" }.trimEnd('/') + "/Notes"
+    const val DUPLICATES = "Duplicates (safe to delete)"
 
     /** Makes the local file (empty if new) and the link. */
     fun create(c: Context, fp: String, name: String, localDir: String, remoteDir: String): NoteLink {
@@ -58,13 +62,54 @@ object NoteLinks {
         return runCatching { c.startActivity(i) }.isSuccess
     }
 
+    private fun req(h: Long, o: JSONObject): JSONObject? = runCatching { JSONObject(Native.request(h, o.toString())) }.getOrNull()
+    private fun ls(h: Long, path: String): List<JSONObject> = req(h, JSONObject().put("op", "ls").put("path", path))?.optJSONArray("entries")
+        ?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }.orEmpty()
+
+    /**
+     * One-time tidy for notes made by Ripple 0.8.1 and earlier: those saved in ~/Notes move into ~/Ripple/notes, and the
+     * "Note (2).md", "Note (3).md"... copies that every sync used to leave behind are moved into a "Duplicates (safe to delete)"
+     * folder beside the note, nothing deleted.
+     */
+    private fun tidy(c: Context, n: NoteLink, h: Long, home: String): NoteLink {
+        var dir = n.remoteDir.trimEnd('/')
+        val name = n.file.name
+        if (home.isNotBlank() && (dir == oldDefaultRemote(home) || dir == "~/Notes")) {
+            val target = defaultRemote(home)
+            req(h, JSONObject().put("op", "mkdir").put("path", target))
+            if (stat(h, "$target/$name") == null && stat(h, "$dir/$name") != null) req(h, JSONObject().put("op", "mv").put("path", "$dir/$name").put("to", "$target/$name"))
+            // Its old duplicates go along into the new folder's Duplicates folder.
+            moveDuplicates(h, dir, name, target)
+            dir = target
+        }
+        moveDuplicates(h, dir, name, dir)
+        // Send the phone's copy once more: the file left on the computer is often the blank first copy, with the words in a duplicate.
+        // remoteStamp stays as it was (a move keeps the time), so a note edited on the computer is still noticed and kept.
+        val done = n.copy(remoteDir = dir, tidied = true, pushed = if (n.file.length() > 0) 0L else n.pushed)
+        update(c, done)
+        return done
+    }
+
+    private fun moveDuplicates(h: Long, from: String, name: String, toDir: String) {
+        val stem = name.substringBeforeLast('.'); val ext = name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
+        val dup = Regex("^" + Regex.escape(stem) + " \\(\\d+\\)" + Regex.escape(ext) + "$")
+        val copies = ls(h, from).filter { !it.optBoolean("dir") && dup.matches(it.optString("name")) }
+        if (copies.isEmpty()) return
+        val bin = "$toDir/$DUPLICATES"
+        req(h, JSONObject().put("op", "mkdir").put("path", bin))
+        copies.forEach { e -> val nm = e.optString("name"); req(h, JSONObject().put("op", "mv").put("path", "$from/$nm").put("to", "$bin/$nm")) }
+    }
+
     private fun stat(h: Long, path: String): JSONObject? = runCatching { JSONObject(Native.request(h, JSONObject().put("op", "stat").put("path", path).toString())).optJSONObject("entry") }.getOrNull()
 
     /** Brings one link up to date. Returns what happened, or null when nothing needed doing. Needs a live connection. */
     fun syncOne(c: Context, n: NoteLink): String? {
         val link = Ripple.link(n.fp) ?: return null
         val h = link.handle; if (h == 0L) return null
+        @Suppress("NAME_SHADOWING") val n = if (n.tidied) n else tidy(c, n, h, link.computer.home)
         val f = n.file
+        // A note you have only just made is empty until you type: there is nothing to send yet (that was the stream of blank notes).
+        if (f.exists() && f.length() == 0L && n.pushed == 0L && stat(h, n.remoteDir.trimEnd('/') + "/" + f.name) == null) return null
         val remote = n.remoteDir.trimEnd('/') + "/" + f.name
         val r = stat(h, remote)
         val rStamp = r?.optLong("mtime") ?: 0L
@@ -75,8 +120,8 @@ object NoteLinks {
             localChanged && remoteChanged -> {
                 // Both sides changed: keep the computer's copy beside the phone's, then send the phone's.
                 val copy = File(f.parentFile, f.nameWithoutExtension + " (from ${link.computer.name}).md")
-                runCatching { Transfers.downloadToCache(c, n.fp, remote) { _, _ -> }.copyTo(copy, overwrite = true) }
-                return push(c, n, h, remote)?.let { "$it; the computer's version was kept as ${copy.name}" }
+                val kept = (r?.optLong("size") ?: 0L) > 0 && runCatching { Transfers.downloadToCache(c, n.fp, remote) { _, _ -> }.copyTo(copy, overwrite = true) }.isSuccess
+                return push(c, n, h, remote)?.let { if (kept) "$it; the computer's version was kept as ${copy.name}" else it }
             }
             !f.exists() && r != null || remoteChanged -> {
                 val got = runCatching { Transfers.downloadToCache(c, n.fp, remote) { _, _ -> } }.getOrNull() ?: return null
@@ -89,7 +134,8 @@ object NoteLinks {
     }
 
     private fun push(c: Context, n: NoteLink, h: Long, remote: String): String? {
-        val ok = runCatching { Transfers.upload(c, n.fp, android.net.Uri.fromFile(n.file), n.remoteDir, notify = false) }.isSuccess
+        // Replace the computer's copy in place. Without this the computer saved every sync as a new "Note (2).md", "Note (3).md"...
+        val ok = runCatching { Transfers.upload(c, n.fp, android.net.Uri.fromFile(n.file), n.remoteDir, notify = false, overwrite = true) }.isSuccess
         if (!ok) return null
         val st = stat(h, remote)
         update(c, n.copy(pushed = n.file.lastModified(), remoteStamp = st?.optLong("mtime") ?: 0L))
@@ -157,7 +203,7 @@ fun NotepadsScreen(fp: String, onBack: () -> Unit) {
 private fun NewNotepadDialog(home: String, computer: String, onDismiss: () -> Unit, onCreate: (String, String, String) -> Unit) {
     var name by remember { mutableStateOf("") }
     var local by remember { mutableStateOf(NoteLinks.defaultFolder()) }
-    var remote by remember { mutableStateOf("$home/Notes") }
+    var remote by remember { mutableStateOf(NoteLinks.defaultRemote(home)) }
     WonderDialog(onDismissRequest = onDismiss, title = { Text("New notepad") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Name") }, placeholder = { Text("Wonderdesk ideas") })

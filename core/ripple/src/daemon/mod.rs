@@ -4,6 +4,7 @@ pub mod monitor;
 
 pub mod files;
 pub mod reach;
+pub mod screen;
 pub mod server;
 pub mod session;
 pub mod stats;
@@ -46,6 +47,8 @@ pub struct Config {
     pub restore_sessions: bool,
     /// Share copied text between the computer and paired phones.
     pub clipboard_sync: bool,
+    /// Let paired phones see and control this computer's screen (Remote desktop).
+    pub remote_desktop: bool,
 }
 
 impl Default for Config {
@@ -66,6 +69,7 @@ impl Default for Config {
             follow_phone_look: true,
             restore_sessions: true,
             clipboard_sync: true,
+            remote_desktop: true,
         }
     }
 }
