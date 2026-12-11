@@ -175,6 +175,80 @@ abstract class WonderActivity : ComponentActivity() {
      */
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
         try { super.dispatchKeyEvent(event) } catch (e: IllegalStateException) { if (e.message?.contains("inactive hierarchy") == true) true else throw e }
+
+    private val wordTap by lazy { DoubleTapWord(this) }
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(ev)
+        runCatching { wordTap.onTouch(ev) }
+        return handled
+    }
+}
+
+/**
+ * Double-tap a word in a text box to select it, as everywhere else on the phone. Compose's text boxes only move the cursor on
+ * a double tap, so after one this finds the focused text box under the finger (through Compose's semantics, the same
+ * information screen readers use) and selects the word the cursor landed in. Nothing else is touched: a double tap outside a
+ * focused text box (to zoom a photo, say) is left alone.
+ */
+internal class DoubleTapWord(private val activity: android.app.Activity) {
+    private val cfg = android.view.ViewConfiguration.get(activity)
+    private var downAt = 0L; private var downX = 0f; private var downY = 0f; private var moved = false
+    private var lastUpAt = 0L; private var lastX = 0f; private var lastY = 0f
+
+    fun onTouch(ev: android.view.MotionEvent) {
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> { downAt = ev.eventTime; downX = ev.rawX; downY = ev.rawY; moved = false }
+            android.view.MotionEvent.ACTION_MOVE -> if (kotlin.math.hypot(ev.rawX - downX, ev.rawY - downY) > cfg.scaledTouchSlop) moved = true
+            android.view.MotionEvent.ACTION_POINTER_DOWN, android.view.MotionEvent.ACTION_CANCEL -> { lastUpAt = 0L; moved = true }
+            android.view.MotionEvent.ACTION_UP -> {
+                if (moved || ev.eventTime - downAt > android.view.ViewConfiguration.getLongPressTimeout()) { lastUpAt = 0L; return }
+                val gap = ev.eventTime - lastUpAt
+                if (lastUpAt > 0 && gap in 30..android.view.ViewConfiguration.getDoubleTapTimeout().toLong() + 100 &&
+                    kotlin.math.hypot(ev.rawX - lastX, ev.rawY - lastY) < cfg.scaledDoubleTapSlop) {
+                    lastUpAt = 0L
+                    val x = ev.rawX; val y = ev.rawY
+                    // Let the text box handle the tap first (it puts the cursor where the finger was), then widen it to the word.
+                    activity.window.decorView.postDelayed({ runCatching { selectWordAt(x, y) } }, 80)
+                } else { lastUpAt = ev.eventTime; lastX = ev.rawX; lastY = ev.rawY }
+            }
+        }
+    }
+
+    private fun selectWordAt(rawX: Float, rawY: Float) {
+        val root = activity.window.decorView.findFocus() as? androidx.compose.ui.node.RootForTest ?: return
+        val view = root as? android.view.View ?: return
+        val at = IntArray(2); view.getLocationOnScreen(at)
+        val px = rawX - at[0]; val py = rawY - at[1]
+        fun find(n: androidx.compose.ui.semantics.SemanticsNode): androidx.compose.ui.semantics.SemanticsNode? {
+            val c = n.config
+            if (c.getOrElseNullable(androidx.compose.ui.semantics.SemanticsProperties.Focused) { null } == true &&
+                c.contains(androidx.compose.ui.semantics.SemanticsActions.SetSelection) &&
+                n.boundsInRoot.contains(androidx.compose.ui.geometry.Offset(px, py))) return n
+            for (k in n.children) find(k)?.let { return it }
+            return null
+        }
+        val node = find(root.semanticsOwner.unmergedRootSemanticsNode) ?: return
+        val c = node.config
+        val text = c.getOrElseNullable(androidx.compose.ui.semantics.SemanticsProperties.EditableText) { null }?.text ?: return
+        val rangeKey = androidx.compose.ui.semantics.SemanticsProperties.TextSelectionRange
+        if (!c.contains(rangeKey)) return
+        val cursor = c[rangeKey].start
+        val word = wordAround(text, cursor) ?: return
+        c[androidx.compose.ui.semantics.SemanticsActions.SetSelection].action?.invoke(word.first, word.last + 1, false)
+    }
+
+    companion object {
+        /** The word at [i] in [t] (letters, digits, _ and inner apostrophes), or the one just before it when [i] sits at a word's end. */
+        fun wordAround(t: String, i: Int): IntRange? {
+            fun w(k: Int) = k in t.indices && (t[k].isLetterOrDigit() || t[k] == '_' || (t[k] == '\'' || t[k] == '’') && k > 0 && k + 1 < t.length && t[k - 1].isLetterOrDigit() && t[k + 1].isLetterOrDigit())
+            var s = i.coerceIn(0, t.length)
+            if (!w(s) && w(s - 1)) s--
+            if (!w(s)) return null
+            var a = s; while (w(a - 1)) a--
+            var b = s; while (w(b + 1)) b++
+            return a..b
+        }
+    }
 }
 
 /**

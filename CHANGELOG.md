@@ -6,6 +6,7 @@
 - **Notepads stop making duplicates.** Every sync used to save the note as a new file ("Note (2).md", "Note (3).md"...) because the computer never replaced its copy. Now the same file is updated in place. A note you have just made is not sent until you type something, so no more blank notes on the computer
 - **Notes live in Ripple's folder.** New notepads and quick notes go to Ripple/notes on the computer. Notepads in the old Notes folder move there by themselves, and the duplicates made so far are moved into a "Duplicates (safe to delete)" folder beside the note, so nothing is lost
 - **Terminal can't get stuck pressing Enter.** A keyboard that kept re-sending Enter (seen when a full screen app like Claude switched screens) could make a terminal unusable. Keyboard resets are now limited to one a second, text typed before the terminal is ready is dropped instead of repeated, and a runaway burst of Enters is stopped with a keyboard reset. Pasting several lines still works
+- Double-tap a word in any text box to select it, like everywhere else on the phone. Before, a double tap only moved the cursor
 
 ## v0.8.1
 
