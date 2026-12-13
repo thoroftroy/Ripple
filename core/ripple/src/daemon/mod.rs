@@ -3,6 +3,7 @@
 pub mod monitor;
 
 pub mod files;
+pub mod folder;
 pub mod reach;
 pub mod screen;
 pub mod server;

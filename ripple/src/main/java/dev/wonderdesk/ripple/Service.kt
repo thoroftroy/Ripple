@@ -142,6 +142,7 @@ class RippleService : Service() {
             while (!Thread.currentThread().isInterrupted) {
                 // Paused while the screen is off; it catches up within half a minute of the screen coming on.
                 runCatching { if (screenOn() && NoteLinks.all(this).isNotEmpty()) NoteLinks.syncAll(this) }
+                runCatching { if (screenOn()) FolderSync.catchUp(this) }
                 try { Thread.sleep(30_000) } catch (_: InterruptedException) { return@Thread }
             }
         }.also { it.isDaemon = true; it.start() }
@@ -165,7 +166,7 @@ class RippleService : Service() {
     /** Screen on: retry unreachable computers now, so the floating button's card is right by the time you look. */
     private fun watchScreen() {
         if (screen != null) return
-        val r = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) { Ripple.retryWaiting(); RippleAssist.refresh() } }
+        val r = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) { Ripple.retryWaiting(); RippleAssist.refresh(); Thread { runCatching { FolderSync.catchUp(c) } }.start() } }
         runCatching { registerReceiver(r, android.content.IntentFilter(Intent.ACTION_SCREEN_ON)) }
         screen = r
     }

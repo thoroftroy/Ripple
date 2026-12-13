@@ -300,7 +300,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             if (connected) WonderMenuItem("Computer usage", WonderIcons.Speed) { if (usage != null) showStats = true else toast(if (usageState.old) friendlyError("unknown request", link.computer.name) else "Reading the computer…") } else null,
             if (connected && Store.clipSync(context)) WonderMenuItem("Clipboard history", WonderIcons.ContentPaste) { clips = true } else null,
             if (connected) WonderMenuItem("Remote desktop (see and control the screen)", WonderIcons.Cast) { open(Screen.Desktop(fp)) } else null,
-            WonderMenuItem("Notepads (with Scribble)", WonderIcons.Notes) { open(Screen.Notepads(fp)) },
+            WonderMenuItem("Notepads and folders (with Scribble)", WonderIcons.Notes) { open(Screen.Notepads(fp)) },
             if (connected && showPower) WonderMenuItem("Sleep the computer", WonderIcons.Bedtime) { confirmSleep = true } else null,
             if (connected && showPower) WonderMenuItem("Lock the computer", WonderIcons.Lock) {
                 scope.launch {

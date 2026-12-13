@@ -1,5 +1,13 @@
 # Ripple changelog
 
+## v0.10.0
+
+- **Edit whole computer folders in Scribble.** In Files, open a folder and tap "Edit this folder in Scribble" (or start from Scribble). Ripple keeps a copy on the phone and both sides stay the same: edits on the phone reach the computer in about a second, and changes on the computer reach the phone the same way. Subfolders, empty folders, renames and deletes are included
+- **Nothing is lost.** Offline edits are sent on the next connection. A file changed on both sides is kept in both versions, an edit beats a delete, and deleted files go to the computer's Trash (or "Ripple Folders/.trash" on the phone for 30 days). Hidden files, build output (target, node_modules) and files over 25 MB stay on the computer only
+- "Notepads and folders" lists the folders being synced. Hold one to stop syncing it
+- Replacing a file from the phone keeps its permissions, so a script stays runnable
+- Needs Ripple for Linux 0.1.34 on the computer. Scribble can update it for you from the phone
+
 ## v0.9.1
 
 - Double-tap a word in any text box to select it, like everywhere else on the phone. Before, a double tap only moved the cursor

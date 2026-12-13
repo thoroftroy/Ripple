@@ -42,7 +42,7 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
     LaunchedEffect(Unit) { link.start() }
     val state by link.state.collectAsState()
     val home = link.computer.home.ifBlank { "~" }
-    var path by rememberSaveable { mutableStateOf(startPath.ifBlank { home }) }
+    var path by rememberSaveable(fp) { mutableStateOf(startPath.ifBlank { home }) }
     var entries by remember { mutableStateOf<List<RemoteEntry>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var showHidden by rememberSaveable { mutableStateOf(false) }
@@ -61,7 +61,7 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
     fun child(e: RemoteEntry) = path.trimEnd('/') + "/" + e.name
 
     // Where you have been, like a browser: Back returns to the previous folder (at the same place in the list), not just its parent.
-    var history by rememberSaveable { mutableStateOf(listOf<String>()) }
+    var history by rememberSaveable(fp) { mutableStateOf(listOf<String>()) }
     val scrollAt = remember { mutableMapOf<String, Int>() }
     var restoreTo by remember { mutableIntStateOf(0) }
     fun go(to: String) {
@@ -136,6 +136,26 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
         }
     }
 
+    /** Keeps the folder on this phone, in step with the computer, and opens it in Scribble. */
+    fun openAsVault(dir: String) {
+        val name = dir.trimEnd('/').substringAfterLast('/')
+        if (!FolderSync.allowed()) {
+            toast("Turn on all files access for Ripple, then try again")
+            runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).setData(Uri.parse("package:" + context.packageName))) }
+            return
+        }
+        work("Copying $name to this phone…") {
+            val f = withContext(Dispatchers.IO) {
+                val before = FolderSync.all(context).map { it.id }
+                FolderSync.add(context, fp, dir).also { f ->
+                    try { FolderSync.sync(context, f) } catch (e: Exception) { if (f.id !in before) FolderSync.remove(context, f.id); throw RuntimeException(friendlyError(e.message, link.computer.name)) }
+                    FolderSync.follow(context, f)
+                }
+            }
+            if (!FolderSync.openInScribble(context, f)) toast("Install Wonderdesk Scribble to edit this folder")
+        }
+    }
+
     BackHandlerCompat(enabled = history.isNotEmpty()) { back() }
 
     WonderApp(
@@ -166,6 +186,8 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
             }
             // Where you are, one tap per folder: jump straight back up to any of them.
             PathBar(path, home) { go(it) }
+            if (path != home && path != "/" && state is LinkState.Connected && busy == null) WButton("Edit this folder in Scribble", { openAsVault(path) },
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 6.dp), icon = WonderIcons.Notes, kind = ButtonKind.Primary)
             busy?.let { LoadingStatus(it, Modifier.fillMaxWidth(), progress = busyProgress, detail = busyDetail, compact = true) }
             val list = entries
             when {
@@ -193,6 +215,7 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
                                         DropdownMenuItem({ Text("Open with…") }, { menu = null; open(e, false) })
                                         DropdownMenuItem({ Text("Share") }, { menu = null; open(e, true) })
                                     }
+                                    if (e.dir) DropdownMenuItem({ Text("Edit in Scribble, kept in sync") }, { menu = null; openAsVault(child(e)) })
                                     DropdownMenuItem({ Text("Copy path") }, {
                                         menu = null
                                         context.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Path", child(e)))

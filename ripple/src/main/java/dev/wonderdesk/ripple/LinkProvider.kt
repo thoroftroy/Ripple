@@ -200,6 +200,10 @@ class LinkProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         ready()
+        // Android checks this when an app opens the provider; checked again here because call() has no check of its own.
+        if (android.os.Binder.getCallingUid() != android.os.Process.myUid() && context!!.checkCallingPermission(PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            throw SecurityException("Only Wonderdesk apps can use this")
+        if (method.startsWith("folder")) return try { folders(method, extras ?: Bundle()) } catch (e: Exception) { Bundle().apply { putString("error", e.message ?: "Something went wrong") } }
         return when (method) {
             "mkdir" -> {
                 val f = extras?.getString("fp") ?: return null
@@ -237,6 +241,40 @@ class LinkProvider : ContentProvider() {
                 }
             }
             else -> null
+        }
+    }
+
+    /** Folders kept on the phone, for Scribble: list, find, open, sync, stop, and update an older computer. A failure comes back as "error". */
+    private fun folders(method: String, x: Bundle): Bundle {
+        val c = context!!
+        fun describe(f: SyncedFolder): JSONObject {
+            val s = FolderSync.status(c, f); val comp = Store.computer(c, f.fp)
+            return JSONObject().put("id", f.id).put("fp", f.fp).put("computer", comp?.name ?: "Computer").put("name", f.name).put("remote", f.remote.replaceFirst(comp?.home?.ifBlank { null } ?: "\u0000", "~"))
+                .put("local", f.local).put("status", s.text).put("busy", s.busy).put("ok", s.ok).put("old", s.oldComputer)
+        }
+        return when (method) {
+            "folders" -> Bundle().apply {
+                putString("folders", org.json.JSONArray(FolderSync.all(c).map { describe(it) }).toString())
+                putBoolean("allowed", FolderSync.allowed())
+            }
+            "folder_find" -> {
+                val r = request(x.getString("fp")!!, JSONObject().put("op", "find_dirs").put("path", "").put("query", x.getString("query")))
+                r.optString("error").takeIf { it.isNotEmpty() }?.let { throw RuntimeException(it) }
+                Bundle().apply { putString("dirs", r.getJSONArray("dirs").toString()) }
+            }
+            "folder_open" -> {
+                val f = FolderSync.add(c, x.getString("fp")!!, absPath(x.getString("path")!!))
+                Bundle().apply { putString("local", f.local); putString("id", f.id) }
+            }
+            // Waits for the sync, which also keeps this app awake until it is done.
+            "folder_sync" -> {
+                val f = FolderSync.holding(c, x.getString("path")!!) ?: throw RuntimeException("That folder isn't kept in sync")
+                FolderSync.sync(c, f); FolderSync.follow(c, f)
+                Bundle()
+            }
+            "folder_stop" -> { FolderSync.remove(c, x.getString("id")!!); Bundle() }
+            "folder_update_computer" -> { FolderSync.updateComputer(c, x.getString("fp")!!); Bundle() }
+            else -> throw RuntimeException("unknown request $method")
         }
     }
 

@@ -377,6 +377,12 @@ where
     if !req["overwrite"].as_bool().unwrap_or(false) {
         path = free_name(&path);
     }
+    // A phone keeping a copy of a folder only replaces the version it last saw, so an edit made here meanwhile is never lost.
+    if let Err(e) = super::folder::unchanged(&path, &req) {
+        proto::write_json(&mut w, &json!({"error": e.to_string()})).await?;
+        return Ok(());
+    }
+    let quiet = req["quiet"].as_bool().unwrap_or(false);
     if let Some(parent) = path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -406,6 +412,15 @@ where
         let _ = tokio::fs::remove_file(&part).await;
         return Ok(());
     }
+    if let Err(e) = super::folder::unchanged(&path, &req) {
+        let _ = tokio::fs::remove_file(&part).await;
+        proto::write_json(&mut w, &json!({"error": e.to_string()})).await?;
+        return Ok(());
+    }
+    // Replacing a file keeps its permissions (a script stays runnable).
+    if let Ok(m) = std::fs::metadata(&path) {
+        let _ = std::fs::set_permissions(&part, m.permissions());
+    }
     tokio::fs::rename(&part, &path).await?;
     if let Some(mt) = req["mtime"].as_u64() {
         let ft = std::time::UNIX_EPOCH + std::time::Duration::from_millis(mt);
@@ -414,9 +429,12 @@ where
         }
     }
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let _ = d.events.send(json!({"event": "file_received", "path": path.to_string_lossy(), "name": name, "size": total}));
-    let _ = std::process::Command::new("notify-send").args(["-a", "Ripple", "-i", "document-save", &format!("Received {name}"), &path.to_string_lossy()]).spawn();
-    proto::write_json(&mut w, &json!({"ok": true, "path": path.to_string_lossy(), "size": total})).await?;
+    if !quiet {
+        let _ = d.events.send(json!({"event": "file_received", "path": path.to_string_lossy(), "name": name, "size": total}));
+        let _ = std::process::Command::new("notify-send").args(["-a", "Ripple", "-i", "document-save", &format!("Received {name}"), &path.to_string_lossy()]).spawn();
+    }
+    let saved = std::fs::metadata(&path).map(|m| super::folder::mtime_ms(&m)).unwrap_or(0);
+    proto::write_json(&mut w, &json!({"ok": true, "path": path.to_string_lossy(), "size": total, "mtime_ms": saved})).await?;
     Ok(())
 }
 

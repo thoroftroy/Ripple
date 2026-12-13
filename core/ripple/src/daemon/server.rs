@@ -225,6 +225,11 @@ where
             Ok(v) => v,
             Err(e) => err(e.to_string()),
         },
+        "sync_tree" | "sync_rm" | "find_dirs" => match super::folder::simple(&op, &req).await {
+            Ok(v) => v,
+            Err(e) => err(e.to_string()),
+        },
+        "sync_watch" => return super::folder::watch(req, r, w).await,
         "get" => return super::files::get(req, r, w).await,
         "put" => return super::files::put(d, req, r, w).await,
         _ => err(format!("unknown request {op}")),

@@ -160,6 +160,7 @@ fun NotepadsScreen(fp: String, onBack: () -> Unit) {
     var adding by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<NoteLink?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
+    var stopping by remember { mutableStateOf<SyncedFolder?>(null) }
     val connected by (link?.state ?: kotlinx.coroutines.flow.MutableStateFlow<LinkState>(LinkState.Idle)).collectAsState()
     // Sync now, then every 20 seconds while this screen is open and on screen.
     val resumed = rememberIsResumed()
@@ -176,6 +177,14 @@ fun NotepadsScreen(fp: String, onBack: () -> Unit) {
             Text("A notepad is a note you write in Scribble on this phone. Ripple keeps it in a folder on $computerName, so it is already there when you get to the computer.", style = MaterialTheme.typography.bodyMedium, color = wonderPalette().secondaryText)
             if (!android.os.Environment.isExternalStorageManager()) Panel { ListRow("Allow all files access", subtitle = "Needed so Scribble and Ripple can share the note's file", icon = WonderIcons.Storage, tint = Color(0xFFE39A12), chevron = true, onClick = { runCatching { context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).setData(android.net.Uri.parse("package:" + context.packageName)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }, help = "Lets Ripple browse the phone's files so you can send them to the computer.") }
             status?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = wonderPalette().success) }
+            val folders = remember(rev, ui) { FolderSync.all(context).filter { it.fp == fp } }
+            if (folders.isNotEmpty()) Panel(title = "Whole folders", footer = "Hold one to stop syncing it. Open more from Files, or from Scribble.") {
+                folders.forEachIndexed { i, f ->
+                    if (i > 0) PanelDivider()
+                    ListRow(f.name, subtitle = FolderSync.status(context, f).text, icon = WonderIcons.FolderOpen, tint = Color(0xFF1C7C8C), chevron = true,
+                        onLongClick = { stopping = f }, onClick = { if (!FolderSync.openInScribble(context, f)) toast("Install Wonderdesk Scribble to edit this folder") })
+                }
+            }
             if (links.isEmpty()) EmptyState("No notepads yet", "Make one for a project, like “Wonderdesk ideas” saved in your project folder on $computerName.", action = { WButton("New notepad", { adding = true }, icon = WonderIcons.NoteAdd, kind = ButtonKind.Primary) })
             else Panel {
                 links.forEachIndexed { i, n ->
@@ -196,6 +205,7 @@ fun NotepadsScreen(fp: String, onBack: () -> Unit) {
             withContext(Dispatchers.Main) { if (n == null) toast("Couldn't create the note in that folder") else { rev++; NoteLinks.openInScribble(context, n) } }
         }
     }
+    stopping?.let { f -> ConfirmDialog("Stop syncing “${f.name}”?", "The files stay on this phone and on $computerName. They just stop updating each other.", "Stop syncing", { FolderSync.remove(context, f.id); stopping = null; rev++ }, { stopping = null }) }
     removing?.let { n -> ConfirmDialog("Stop syncing “${n.name}”?", "The note stays on this phone and on $computerName. They just stop updating each other.", "Stop syncing", { NoteLinks.remove(context, n.id); removing = null; rev++ }, { removing = null }) }
 }
 

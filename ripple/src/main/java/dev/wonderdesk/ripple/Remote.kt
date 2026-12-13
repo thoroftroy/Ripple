@@ -192,6 +192,7 @@ class Link(var computer: Computer) {
             state.value = LinkState.Connected(via)
             Store.setSeenAt(Ripple.app, computer.fp, System.currentTimeMillis()); Store.setSleptAt(Ripple.app, computer.fp, 0L)
             refreshInfo(h)
+            runCatching { FolderSync.connected(Ripple.app, computer.fp) }
             if (Ripple.onScreen) Ripple.main.post { if (handle == h) terminals.values.forEach { it.attach(h) } }
             watch(h)
             handle = 0
