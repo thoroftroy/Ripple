@@ -50,6 +50,24 @@ object Ripple {
         val dir = java.io.File(app.filesDir, "identity").apply { mkdirs() }
         fingerprint = Native.init(dir.absolutePath, android.os.Build.MODEL ?: "Phone")
         ready = true
+        watchNetwork()
+    }
+
+    /** Notices the phone switching networks for as long as Ripple's process runs. (Only the background service did this before, so
+     *  leaving Wi-Fi with Ripple on screen froze it until the old connection timed out.) */
+    private fun watchNetwork() {
+        val cm = app.getSystemService(android.net.ConnectivityManager::class.java)
+        var last: android.net.Network? = cm.activeNetwork
+        var addresses: Set<String> = emptySet()
+        runCatching { cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) { if (network != last) { last = network; addresses = emptySet(); networkChanged() } }
+            // The same network, but the phone lost the address it was using there: the connection may be dead.
+            override fun onLinkPropertiesChanged(network: android.net.Network, p: android.net.LinkProperties) {
+                val now = p.linkAddresses.mapNotNull { it.address.hostAddress }.toSet()
+                val gone = addresses.any { it !in now }; addresses = now
+                if (gone) synchronized(this@Ripple) { links.values.toList() }.forEach { it.checkAlive() }
+            }
+        }) }
     }
 
     @Synchronized fun link(fp: String): Link? {
@@ -162,13 +180,17 @@ class Link(var computer: Computer) {
         } else wake.trySend(Unit)
     }
 
+    /** How many packets have arrived on a connection. Still growing means it is alive, however slow. */
+    private fun heard(h: Long) = runCatching { JSONObject(Native.connInfo(h)).optLong("rx") }.getOrDefault(0L)
+
     /** Ripple came on screen: a connection that died while the phone slept looks fine until it is used, so ask the computer
      *  something small and reconnect if nothing comes back, instead of showing a frozen screen for up to a minute. */
     fun checkAlive() {
         val h = handle
         if (!wanted || h == 0L) return
         scope.launch {
-            val late = Watchdog.schedule({ if (handle == h) reconnectNow() }, 6, java.util.concurrent.TimeUnit.SECONDS)
+            val before = heard(h)
+            val late = Watchdog.schedule({ if (handle == h && heard(h) == before) reconnectNow() }, 6, java.util.concurrent.TimeUnit.SECONDS)
             // An answer of any kind, even "unknown request", means the connection works.
             runCatching { Native.request(h, JSONObject().put("op", "stat").put("path", "/").toString()) }
             late.cancel(false)
@@ -190,8 +212,8 @@ class Link(var computer: Computer) {
                 // unreachable is tried less and less often: half a minute at first, then a few minutes, then every fifteen
                 // (every thirty with the screen off). Opening Ripple, the screen coming on or a network change still retries at once.
                 val screen = screenOn()
-                // While you are looking at Ripple it never waits long: at most 20 seconds, or a minute once it has failed for a while.
-                val cap = when { Ripple.onScreen -> if (attempt <= 10) 20 else 60; attempt <= 3 -> if (screen) 30 else 300; attempt <= 8 -> if (screen) 120 else 600; else -> if (screen) 900 else 1800 }
+                // While you are looking at Ripple (or at a computer's note in Scribble) it never waits long: at most 20 seconds, or a minute once it has failed for a while.
+                val cap = when { Ripple.onScreen || LinkProvider.inUse() -> if (attempt <= 10) 20 else 60; attempt <= 3 -> if (screen) 30 else 300; attempt <= 8 -> if (screen) 120 else 600; else -> if (screen) 900 else 1800 }
                 val wait = minOf(cap, 2 shl minOf(attempt, 8)).toLong()
                 lastError = e.message ?: ""
                 state.value = LinkState.Offline(e.message ?: "Couldn't connect", System.currentTimeMillis() + wait * 1000)
@@ -209,6 +231,8 @@ class Link(var computer: Computer) {
             Store.setSeenAt(Ripple.app, computer.fp, System.currentTimeMillis()); Store.setSleptAt(Ripple.app, computer.fp, 0L)
             refreshInfo(h)
             runCatching { FolderSync.connected(Ripple.app, computer.fp) }
+            // Notes written while the computer was out of reach go out now.
+            scope.launch { runCatching { NoteLinks.syncAll(Ripple.app, computer.fp) } }
             if (Ripple.onScreen) Ripple.main.post { if (handle == h) terminals.values.forEach { it.attach(h) } }
             watch(h)
             handle = 0
@@ -278,7 +302,11 @@ class Link(var computer: Computer) {
         // A quick request that gets no answer means the connection died without saying so (the computer restarted Ripple,
         // slept, or the network changed). Reconnect then, instead of waiting out the one minute idle timeout with a frozen screen.
         val slowOk = req.optString("op") in setOf("thumb", "monitor_start", "power")
-        val watchdog = if (slowOk) null else Watchdog.schedule({ if (handle == h) reconnectNow() }, 12, java.util.concurrent.TimeUnit.SECONDS)
+        // A slow network or a big transfer also delays answers, but then packets keep arriving: that connection is left alone.
+        var before = if (slowOk) 0L else heard(h)
+        val watchdog = if (slowOk) null else Watchdog.scheduleWithFixedDelay({
+            val now = heard(h); if (handle == h && now == before) reconnectNow(); before = now
+        }, 10, 10, java.util.concurrent.TimeUnit.SECONDS)
         try { return JSONObject(Native.request(h, req.toString())) } finally { watchdog?.cancel(false) }
     }
 

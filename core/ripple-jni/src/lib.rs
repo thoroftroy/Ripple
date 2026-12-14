@@ -200,7 +200,7 @@ pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_connInfo<'l>(mut en
         Some(c) => {
             let alive = c.conn.close_reason().is_none();
             let rtt = c.conn.rtt().as_millis() as u64;
-            let v = json!({"via": c.via, "remote": c.remote.to_string(), "alive": alive, "rtt_ms": rtt});
+            let v = json!({"via": c.via, "remote": c.remote.to_string(), "alive": alive, "rtt_ms": rtt, "rx": c.conn.stats().udp_rx.datagrams});
             out(&mut env, &v.to_string())
         }
         None => out(&mut env, "{\"alive\":false}"),

@@ -400,7 +400,7 @@ pub async fn run() -> Result<()> {
                 eprintln!("ripple: another Ripple service is already running; standing by until it stops");
                 said = true;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
     let d = Daemon::load()?;
@@ -456,6 +456,12 @@ pub async fn run() -> Result<()> {
     let list: Vec<Arc<Session>> = d.sessions.lock().unwrap().values().cloned().collect();
     for s in list {
         s.kill();
+    }
+    // Say goodbye, so phones start reconnecting at once instead of waiting until the silence looks like a dead connection.
+    let ep = d.endpoint.lock().unwrap().take();
+    if let Some((ep, _)) = ep {
+        ep.close(0u32.into(), b"restarting");
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(800), ep.wait_idle()).await;
     }
     let _ = std::fs::remove_file(&sock);
     Ok(())

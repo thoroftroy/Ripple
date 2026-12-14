@@ -10,14 +10,28 @@ use std::time::Duration;
 
 static DOORBELL_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
+fn listen(d: &Arc<Daemon>, port: u16) -> anyhow::Result<()> {
+    let (ep, stun) = crate::tls::server_config(&d.id).and_then(|cfg| crate::net::endpoint_with(port, Some(cfg), Some(&d.id.key_der)))?;
+    *d.endpoint.lock().unwrap() = Some((ep.clone(), stun));
+    tokio::spawn(super::server::serve_quic(d.clone(), ep));
+    Ok(())
+}
+
 pub async fn start(d: Arc<Daemon>) {
     let port = d.cfg.read().unwrap().port;
-    match crate::tls::server_config(&d.id).and_then(|cfg| crate::net::endpoint_with(port, Some(cfg), Some(&d.id.key_der))) {
-        Ok((ep, stun)) => {
-            *d.endpoint.lock().unwrap() = Some((ep.clone(), stun));
-            tokio::spawn(super::server::serve_quic(d.clone(), ep));
-        }
-        Err(e) => eprintln!("ripple: can't listen on UDP port {port}: {e}. Phones won't be able to connect."),
+    if let Err(e) = listen(&d, port) {
+        eprintln!("ripple: can't listen on UDP port {port}: {e}. Phones can't connect until it is free; trying again until it is.");
+        // Usually the previous Ripple still shutting down. Giving up here left the computer unreachable until the next restart.
+        let d = d.clone();
+        tokio::spawn(async move {
+            for tries in 0u32.. {
+                tokio::time::sleep(Duration::from_millis(if tries < 40 { 250 } else { 3000 })).await;
+                if listen(&d, port).is_ok() {
+                    eprintln!("ripple: now listening on UDP port {port}");
+                    break;
+                }
+            }
+        });
     }
     tokio::spawn(discovery(d.clone()));
     tokio::spawn(upnp(d.clone()));
@@ -196,7 +210,16 @@ async fn on_knock(d: Arc<Daemon>, msg: Value) {
             seen.remove(0);
         }
     }
-    let Some((ep, stun)) = d.endpoint.lock().unwrap().clone() else { return };
+    // Just started and the port isn't free yet: the phone is waiting for an answer, so hold its knock instead of dropping it.
+    let mut open = d.endpoint.lock().unwrap().clone();
+    for _ in 0..40 {
+        if open.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        open = d.endpoint.lock().unwrap().clone();
+    }
+    let Some((ep, stun)) = open else { return };
     let targets: Vec<SocketAddr> = msg["addrs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect()).unwrap_or_default();
     // Packets towards the phone open our router's firewall for its packets coming back.
     if let Ok(cfg) = crate::tls::client_config(&d.id, Some("0".repeat(64))) {

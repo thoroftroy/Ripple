@@ -27,6 +27,9 @@ class LinkProvider : ContentProvider() {
     companion object {
         const val AUTHORITY = "dev.wonderdesk.ripple.link"
         const val PERMISSION = "dev.wonderdesk.ripple.ACCESS_LINK"
+        @Volatile private var lastUse = 0L
+        /** True while another Wonderdesk app is working with a computer through Ripple (Scribble asks every few seconds with a note open). */
+        fun inUse() = System.currentTimeMillis() - lastUse < 60_000
         private const val COMPUTERS = 1
         private const val LS = 2
         private const val FILE = 3
@@ -203,6 +206,8 @@ class LinkProvider : ContentProvider() {
         // Android checks this when an app opens the provider; checked again here because call() has no check of its own.
         if (android.os.Binder.getCallingUid() != android.os.Process.myUid() && context!!.checkCallingPermission(PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             throw SecurityException("Only Wonderdesk apps can use this")
+        lastUse = System.currentTimeMillis()
+        if (method.startsWith("note_")) return try { notes(method, extras ?: Bundle()) } catch (e: Exception) { Bundle().apply { putString("error", e.message ?: "Something went wrong") } }
         if (method.startsWith("folder")) return try { folders(method, extras ?: Bundle()) } catch (e: Exception) { Bundle().apply { putString("error", e.message ?: "Something went wrong") } }
         return when (method) {
             "mkdir" -> {
@@ -244,6 +249,18 @@ class LinkProvider : ContentProvider() {
         }
     }
 
+    /** Single notes shared with a computer, for Scribble: how a note is doing, send it now, or follow it to a new name. */
+    private fun notes(method: String, x: Bundle): Bundle {
+        val c = context!!; val path = x.getString("path")!!
+        when (method) {
+            "note_status" -> NoteLinks.status(c, path)?.let { (text, held) -> return Bundle().apply { putString("text", text); putBoolean("waiting", held) } }
+            "note_sync" -> NoteLinks.send(c, path)
+            "note_moved" -> NoteLinks.moved(c, path, x.getString("to")!!)
+            else -> throw RuntimeException("unknown request $method")
+        }
+        return Bundle()
+    }
+
     /** Folders kept on the phone, for Scribble: list, find, open, sync, stop, and update an older computer. A failure comes back as "error". */
     private fun folders(method: String, x: Bundle): Bundle {
         val c = context!!
@@ -269,6 +286,7 @@ class LinkProvider : ContentProvider() {
             // Waits for the sync, which also keeps this app awake until it is done.
             "folder_sync" -> {
                 val f = FolderSync.holding(c, x.getString("path")!!) ?: throw RuntimeException("That folder isn't kept in sync")
+                NoteJob.schedule(c)   // sends it later by itself if the computer can't be reached now
                 FolderSync.sync(c, f); FolderSync.follow(c, f)
                 Bundle()
             }

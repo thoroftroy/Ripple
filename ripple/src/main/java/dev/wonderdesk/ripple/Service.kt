@@ -9,11 +9,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 object Notifier {
@@ -98,40 +98,57 @@ object Notifier {
 
 /** Keeps connections alive while Ripple is in the background so sessions can alert you. */
 class RippleService : Service() {
-    private var callback: ConnectivityManager.NetworkCallback? = null
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     /** Shows the "connected" notification. Android gives a few seconds after startForegroundService to do this, no matter what else happens. */
-    private fun goForeground(names: String) {
+    private fun goForeground(title: String) {
+        val n = note(title)
+        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
+    }
+
+    private fun note(title: String): Notification {
         val stop = PendingIntent.getService(this, 1, Intent(this, RippleService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = Notification.Builder(this, Notifier.CH_LINK).setSmallIcon(R.drawable.ic_stat_ripple)
-            .setContentTitle("Connected to $names").setContentText("Sessions can alert you while Ripple is closed")
+        return Notification.Builder(this, Notifier.CH_LINK).setSmallIcon(R.drawable.ic_stat_ripple)
+            .setContentTitle(title).setOnlyAlertOnce(true).setContentText("Sessions can alert you while Ripple is closed")
             .setContentIntent(open).addAction(Notification.Action.Builder(null, "Disconnect", stop).build()).setOngoing(true).build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Promote to a foreground service first, before anything that could be slow or fail, so Android never kills the app
         // for "did not call startForeground in time". That includes the stop request, which must also start with it.
         Notifier.channels(this)
-        goForeground("your computer")
+        goForeground("Ripple is running")
         starting = false
         runCatching { Ripple.init(this) }
         // Ripple was reopened before Android got round to starting this: stop now that it is safe to.
         if (stopWanted) { stopWanted = false; stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return START_NOT_STICKY }
         if (intent?.action == "stop") {
+            titles?.cancel()
             runCatching { Ripple.active().forEach { it.stop() } }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        runCatching { Ripple.active().joinToString { it.computer.name }.ifBlank { null } }.getOrNull()?.let { goForeground(it) }
-        watchNetwork()
+        // Android stopped Ripple to free memory and has now started this again by itself: there is no connection yet, so make one.
+        if (intent == null && Ripple.active().isEmpty()) runCatching { Store.lastComputer(this)?.let { Ripple.link(it)?.start() } }
+        showStates()
         watchScreen()
         startNoteSync()
         return START_STICKY
+    }
+
+    private var titles: kotlinx.coroutines.Job? = null
+    /** The notification says what is true now: it used to say "Connected" even while the computer couldn't be reached. */
+    private fun showStates() {
+        titles?.cancel()
+        val links = Ripple.active(); if (links.isEmpty()) return
+        titles = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
+            combine(links.map { it.state }) { now ->
+                val on = links.filterIndexed { i, _ -> now[i] is LinkState.Connected }
+                if (on.isNotEmpty()) "Connected to " + on.joinToString { it.computer.name } else "Trying to reach " + links.joinToString { it.computer.name }
+            }.distinctUntilChanged().collect { t -> runCatching { getSystemService(NotificationManager::class.java).notify(1, note(t)) } }
+        }
     }
 
     private var noteSync: Thread? = null
@@ -148,20 +165,6 @@ class RippleService : Service() {
         }.also { it.isDaemon = true; it.start() }
     }
 
-    private fun watchNetwork() {
-        if (callback != null) return
-        val cm = getSystemService(ConnectivityManager::class.java)
-        var last: Network? = cm.activeNetwork
-        val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                if (network != last) { last = network; Ripple.networkChanged() }
-            }
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {}
-        }
-        runCatching { cm.registerDefaultNetworkCallback(cb) }
-        callback = cb
-    }
-
     private var screen: BroadcastReceiver? = null
     /** Screen on: retry unreachable computers now, so the floating button's card is right by the time you look. */
     private fun watchScreen() {
@@ -173,8 +176,7 @@ class RippleService : Service() {
 
     override fun onDestroy() {
         screen?.let { runCatching { unregisterReceiver(it) } }
-        noteSync?.interrupt()
-        callback?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
+        noteSync?.interrupt(); titles?.cancel()
         super.onDestroy()
     }
 

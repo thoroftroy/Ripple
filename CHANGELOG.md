@@ -1,5 +1,17 @@
 # Ripple changelog
 
+## v0.10.2
+
+- **Notes written while you're offline say so, and are sent by themselves.** The note in Scribble and the Notepads screen now say whether this phone is offline or the computer can't be reached, that the note is saved on this phone, and that it goes over once there is a connection. It is sent as soon as the computer is back, even with Ripple and Scribble closed (Android decides exactly when in that case). Needs Scribble 0.13.2
+- Notes go to the computer after each pause in typing, instead of up to half a minute later
+- Fixed: changing the title of a Ripple note made Ripple lose track of it, so it stopped syncing. The computer's file is now renamed too. Notes that were lost this way are listed in Notepads as "Only on this phone", with a button to send them
+- Fixed: if the connection dropped in the middle of syncing a note, Ripple could take that to mean the computer had no such file. If both sides changed, the computer's version is now always kept before yours is sent
+- Switching networks is noticed while Ripple is on screen too, not only in the background
+- A slow connection or a big transfer is no longer mistaken for a dead one and cut off
+- The notification says "Trying to reach" when the computer can't be reached. It said "Connected" the whole time
+- Ripple reconnects by itself after Android stopped it to free memory
+- Ripple for Linux 0.1.36: phones reconnect about a second after the service restarts (it took 11 to 75 seconds in tests), it keeps trying if its network port is busy at the start instead of staying unreachable, and a phone that knocks during a restart is answered
+
 ## v0.10.1
 
 - **Connecting away from home works on more networks.** Over IPv4, neither side knew the address its router or phone carrier shows to the internet, so there was no way through without IPv6 on both ends. Both now look it up (with a public STUN server from Google or Cloudflare, which sees only that some device asked) and tell each other. In a test with a home router and a carrier network in between, 0.10.0 failed every time and this connects in under 2 seconds

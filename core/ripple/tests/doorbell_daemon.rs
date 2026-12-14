@@ -14,6 +14,10 @@ async fn a_knock_from_a_paired_phone_is_answered_quickly() {
     let d = Daemon::load().unwrap();
     d.cfg.write().unwrap().port = 47895;
     d.cfg.write().unwrap().upnp = false;
+    // RIPPLE_TEST_RELAY=http://127.0.0.1:8099 keeps this off the public relay, which allows each home only so many requests.
+    if let Ok(server) = std::env::var("RIPPLE_TEST_RELAY") {
+        d.cfg.write().unwrap().doorbell.server = server;
+    }
     let phone = ripple::identity::Identity::generate("test phone").unwrap();
     d.devices.lock().unwrap().push(Device { fp: phone.fingerprint(), name: "test phone".into(), added: 0, last_seen: 0 });
     ripple::daemon::reach::start(d.clone()).await;

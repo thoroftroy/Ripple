@@ -44,6 +44,7 @@
         <service android:name=".RippleService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keeps a live terminal connection to the user's own computer so running sessions can alert them" />
         </service>
+        <service android:name=".NoteJob" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".ActionReceiver" android:exported="false" />
         <receiver android:name=".PowerAlarmReceiver" android:exported="false" />
         <receiver android:name=".PowerBootReceiver" android:exported="true"><intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter></receiver>

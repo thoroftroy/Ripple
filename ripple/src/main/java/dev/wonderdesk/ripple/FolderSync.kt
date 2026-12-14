@@ -71,7 +71,8 @@ object FolderSync {
         val name = Store.computer(c, f.fp)?.name ?: "the computer"
         val s = status[f.id]
         if (s != null && (s.busy || s.oldComputer)) return s
-        if (Ripple.link(f.fp)?.handle ?: 0L == 0L) return Status("$name isn't connected. Edits are kept here and sent when it is")
+        if (Ripple.link(f.fp)?.handle ?: 0L == 0L) return Status(if (Presence.phoneOffline()) "This phone is offline. Edits are saved here and go to $name once you're back online"
+            else "$name can't be reached right now. Edits are saved here and sent as soon as it can be")
         return s ?: Status("Waiting to sync")
     }
 
@@ -129,6 +130,9 @@ object FolderSync {
         follow(c, f)
         if (waiting.contains(f.id) || runCatching { localChanged(c, f) }.getOrDefault(false)) runCatching { sync(c, f) }
     }
+
+    /** Computers with folder edits on this phone that they don't have yet. */
+    fun waitingComputers(c: Context) = all(c).filter { f -> f.id in waiting || runCatching { localChanged(c, f) }.getOrDefault(false) }.map { it.fp }
 
     private fun old(e: Exception) = e.message?.contains("unknown request") == true
     private fun gone(c: Context, f: SyncedFolder) = all(c).none { it.id == f.id }
