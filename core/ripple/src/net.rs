@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::doorbell::DoorbellInfo;
+use crate::stun::Stun;
 
 /// Everything a phone needs to find and trust a computer. Sent while pairing and refreshed on
 /// every connection, so addresses that change (new IPv6 prefix, new router) follow along.
@@ -96,14 +97,15 @@ pub fn dual_stack_udp(port: u16) -> Result<UdpSocket> {
     Ok(UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], port)))?)
 }
 
-pub fn endpoint(port: u16, server: Option<quinn::ServerConfig>) -> Result<quinn::Endpoint> {
+/// A QUIC endpoint, and the [Stun] on the same socket that can tell its public address.
+pub fn endpoint(port: u16, server: Option<quinn::ServerConfig>) -> Result<(quinn::Endpoint, Arc<Stun>)> {
     endpoint_with(port, server, None)
 }
 
 /// [endpoint], with the stateless-reset key derived from [reset_seed] (the computer's private key). The key then stays the same
 /// across restarts, so when the daemon restarts, a phone still talking on the old connection is told at once that it is gone
 /// and reconnects, instead of waiting out the 60 second idle timeout with a frozen screen.
-pub fn endpoint_with(port: u16, server: Option<quinn::ServerConfig>, reset_seed: Option<&[u8]>) -> Result<quinn::Endpoint> {
+pub fn endpoint_with(port: u16, server: Option<quinn::ServerConfig>, reset_seed: Option<&[u8]>) -> Result<(quinn::Endpoint, Arc<Stun>)> {
     let sock = dual_stack_udp(port)?;
     let cfg = match reset_seed {
         Some(seed) => {
@@ -116,8 +118,9 @@ pub fn endpoint_with(port: u16, server: Option<quinn::ServerConfig>, reset_seed:
         }
         None => quinn::EndpointConfig::default(),
     };
-    let ep = quinn::Endpoint::new(cfg, server, sock, Arc::new(quinn::TokioRuntime))?;
-    Ok(ep)
+    let stun = Stun::wrap(sock)?;
+    let ep = quinn::Endpoint::new_with_abstract_socket(cfg, server, stun.clone(), Arc::new(quinn::TokioRuntime))?;
+    Ok((ep, stun))
 }
 
 /// Turns "host:port", "[v6]:port", "host" or "v6" into socket addresses (resolving names).

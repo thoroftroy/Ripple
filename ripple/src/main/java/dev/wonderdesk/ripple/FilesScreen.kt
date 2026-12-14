@@ -111,7 +111,13 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
         }
     }
 
-    fun open(e: RemoteEntry, share: Boolean) {
+    fun open(e: RemoteEntry, share: Boolean, choose: Boolean = false) {
+        // A note inside a folder that is kept on this phone: open that copy, so edits go back to the computer.
+        if (!share && !choose && e.name.substringAfterLast('.', "").lowercase() in setOf("md", "markdown", "txt")) {
+            val kept = FolderSync.all(context).firstOrNull { it.fp == fp && child(e).startsWith(it.remote.trimEnd('/') + "/") }
+            val copy = kept?.let { java.io.File(it.local, child(e).removePrefix(it.remote.trimEnd('/') + "/")) }
+            if (copy?.isFile == true && NoteLinks.openInScribble(context, copy.path)) return
+        }
         // Videos and music open in Memories or Bliss Player right away and are read as they play, instead of downloading first.
         if (!share) {
             val t = MimeTypeMap.getSingleton().getMimeTypeFromExtension(e.name.substringAfterLast('.', "").lowercase()) ?: ""
@@ -212,7 +218,7 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
                                 DropdownMenu(menu == e, { menu = null }) {
                                     if (!e.dir) {
                                         DropdownMenuItem({ Text("Save to Downloads") }, { menu = null; scope.launch(Dispatchers.IO) { Transfers.downloadToDownloads(context, fp, child(e), e.name) }; toast("Saving ${e.name}…") })
-                                        DropdownMenuItem({ Text("Open with…") }, { menu = null; open(e, false) })
+                                        DropdownMenuItem({ Text("Open with…") }, { menu = null; open(e, false, choose = true) })
                                         DropdownMenuItem({ Text("Share") }, { menu = null; open(e, true) })
                                     }
                                     if (e.dir) DropdownMenuItem({ Text("Edit in Scribble, kept in sync") }, { menu = null; openAsVault(child(e)) })

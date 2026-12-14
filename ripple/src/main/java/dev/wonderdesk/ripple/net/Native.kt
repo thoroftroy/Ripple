@@ -18,6 +18,8 @@ object Native {
     @JvmStatic external fun pair(addr: String, pin: String?, code: String?, device: String, bell: String?, cb: StatusCallback?): String
     @JvmStatic external fun compareCode(serverFp: String): String
     @JvmStatic external fun connect(info: String, cb: StatusCallback?): Long
+    /** Makes every [connect] that is still trying fail now (the phone switched networks). */
+    @JvmStatic external fun giveUp()
     @JvmStatic external fun connInfo(h: Long): String
     @JvmStatic external fun isAlive(h: Long): Boolean
     @JvmStatic external fun request(h: Long, json: String): String

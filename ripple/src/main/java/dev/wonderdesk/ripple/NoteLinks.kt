@@ -56,9 +56,10 @@ object NoteLinks {
     }
 
     /** Opens the note in Scribble, which saves straight into the file. */
-    fun openInScribble(c: Context, n: NoteLink): Boolean {
+    fun openInScribble(c: Context, n: NoteLink) = openInScribble(c, n.local)
+    fun openInScribble(c: Context, path: String): Boolean {
         val i = c.packageManager.getLaunchIntentForPackage("dev.wonderdesk.scribble") ?: return false
-        i.putExtra("path", n.local).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        i.putExtra("path", path).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return runCatching { c.startActivity(i) }.isSuccess
     }
 

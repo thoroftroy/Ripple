@@ -12,7 +12,7 @@
 //! terminal data, files or credentials pass through it, and the server address is configurable
 //! (anyone can run their own ntfy server).
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use chacha20poly1305::aead::{Aead, KeyInit};
@@ -85,8 +85,59 @@ impl DoorbellInfo {
             .header("Cache", "yes")
             .header("Firebase", "no")
             .send(body.as_bytes())
-            .context("Couldn't reach the doorbell relay. Is this device online?")?;
+            .map_err(|e| match e {
+                ureq::Error::StatusCode(429) => anyhow!("The doorbell relay is busy (too many requests from this network)"),
+                e => anyhow!("Couldn't reach the doorbell relay. Is this device online? ({e})"),
+            })?;
         Ok(())
+    }
+
+    /// [ring], trying a few more times when it fails: a phone that has just switched networks, or a busy relay, often needs a
+    /// second try. Blocking, up to about `patience`.
+    pub fn ring_until(&self, msg: &Value, patience: Duration) -> Result<()> {
+        let until = std::time::Instant::now() + patience;
+        let mut wait = Duration::from_millis(500);
+        loop {
+            match self.ring(msg) {
+                Err(_) if std::time::Instant::now() + wait < until => {
+                    std::thread::sleep(wait);
+                    wait *= 2;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Waits on one open request until a message `wanted` accepts arrives, from `since` on. Blocking, up to `patience`.
+    /// The relay allows about 60 requests in a row and then one every 5 seconds, so asking again and again for an answer would
+    /// use that up within two or three attempts, and the answer would then be refused too.
+    pub fn wait_for(&self, since: u64, patience: Duration, wanted: impl Fn(&Value) -> bool) -> Option<Value> {
+        let until = std::time::Instant::now() + patience;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(left)).build().into();
+            if let Ok(resp) = agent.get(&format!("{}/json?since={since}", self.url())).call() {
+                for line in std::io::BufReader::new(resp.into_body().into_reader()).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some(v) = self.read(&line).filter(|v| wanted(v)) {
+                        return Some(v);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1500).min(until.saturating_duration_since(std::time::Instant::now())));
+        }
+    }
+
+    /// The decrypted message in one line from the relay, if it is one and is for us.
+    fn read(&self, line: &str) -> Option<Value> {
+        let ev: Value = serde_json::from_str(line).ok()?;
+        if ev["event"] != "message" {
+            return None;
+        }
+        self.open(ev["message"].as_str()?).ok()
     }
 
     /// Messages posted since `since` (unix seconds). Blocking.
@@ -99,16 +150,7 @@ impl DoorbellInfo {
         let mut out = vec![];
         let reader = std::io::BufReader::new(resp.into_body().into_reader());
         for line in reader.lines() {
-            let line = line?;
-            if let Ok(ev) = serde_json::from_str::<Value>(&line) {
-                if ev["event"] == "message" {
-                    if let Some(m) = ev["message"].as_str() {
-                        if let Ok(v) = self.open(m) {
-                            out.push(v);
-                        }
-                    }
-                }
-            }
+            out.extend(self.read(&line?));
         }
         Ok(out)
     }
@@ -154,7 +196,7 @@ impl DoorbellInfo {
                 Err(e) => {
                     on_state(false, Some(e.to_string()));
                     std::thread::sleep(Duration::from_secs(backoff));
-                    backoff = (backoff * 2).min(60);
+                    backoff = (backoff * 2).min(20);
                 }
             }
         }

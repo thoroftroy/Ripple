@@ -13,8 +13,8 @@ static DOORBELL_STOP: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 pub async fn start(d: Arc<Daemon>) {
     let port = d.cfg.read().unwrap().port;
     match crate::tls::server_config(&d.id).and_then(|cfg| crate::net::endpoint_with(port, Some(cfg), Some(&d.id.key_der))) {
-        Ok(ep) => {
-            *d.endpoint.lock().unwrap() = Some(ep.clone());
+        Ok((ep, stun)) => {
+            *d.endpoint.lock().unwrap() = Some((ep.clone(), stun));
             tokio::spawn(super::server::serve_quic(d.clone(), ep));
         }
         Err(e) => eprintln!("ripple: can't listen on UDP port {port}: {e}. Phones won't be able to connect."),
@@ -134,10 +134,12 @@ pub fn restart_doorbell(d: Arc<Daemon>) {
         std::thread::spawn(move || {
             let mut since = crate::util::now_secs();
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(6));
-                let from = since.saturating_sub(8);
-                since = crate::util::now_secs();
-                if let Ok(msgs) = bell.poll(from) {
+                // The relay refills one request every 5 seconds per home network, and phones at home share that: ask half as often.
+                std::thread::sleep(Duration::from_secs(10));
+                let asked = crate::util::now_secs();
+                if let Ok(msgs) = bell.poll(since.saturating_sub(20)) {
+                    // Only move on once the relay answered, or knocks from a failed check would never be heard.
+                    since = asked;
                     for msg in msgs {
                         let d = d.clone();
                         rt.spawn(async move { on_knock(d, msg).await });
@@ -160,6 +162,10 @@ pub fn restart_doorbell(d: Arc<Daemon>) {
         );
     });
 }
+
+/// When packets are sent towards a phone that knocked (ms). They go on for a while because the phone only starts its side once the
+/// answer has reached it, which takes a few seconds on a slow mobile network.
+const PUNCHES: [u64; 7] = [0, 300, 900, 2000, 3500, 5500, 8000];
 
 async fn on_knock(d: Arc<Daemon>, msg: Value) {
     if msg["t"] != "knock" {
@@ -190,12 +196,12 @@ async fn on_knock(d: Arc<Daemon>, msg: Value) {
             seen.remove(0);
         }
     }
-    let Some(ep) = d.endpoint.lock().unwrap().clone() else { return };
+    let Some((ep, stun)) = d.endpoint.lock().unwrap().clone() else { return };
     let targets: Vec<SocketAddr> = msg["addrs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect()).unwrap_or_default();
     // Packets towards the phone open our router's firewall for its packets coming back.
     if let Ok(cfg) = crate::tls::client_config(&d.id, Some("0".repeat(64))) {
-        for t in targets {
-            for delay in [0u64, 300, 900, 2000] {
+        for &t in &targets {
+            for delay in PUNCHES {
                 let ep = ep.clone();
                 let cfg = cfg.clone();
                 tokio::spawn(async move {
@@ -208,8 +214,24 @@ async fn on_knock(d: Arc<Daemon>, msg: Value) {
         }
     }
     let info = d.info();
-    let answer = json!({"t": "answer", "nonce": nonce, "to": from, "addrs": info.addrs, "ts": crate::util::now_secs()});
-    if let Some(bell) = info.doorbell {
-        let _ = tokio::task::spawn_blocking(move || bell.ring(&answer)).await;
+    let Some(bell) = info.doorbell.clone() else { return };
+    // The router gives this socket a public address that only the outside can see, and it changes: look it up for each knock.
+    let mut addrs = info.addrs.clone();
+    for a in stun.public_addrs(Duration::from_millis(1200)).await {
+        let a = a.to_string();
+        if !addrs.contains(&a) {
+            addrs.push(a);
+        }
     }
+    let count = addrs.len();
+    let answer = json!({"t": "answer", "nonce": nonce, "to": from, "addrs": addrs, "ts": crate::util::now_secs()});
+    let sent = tokio::task::spawn_blocking(move || bell.ring_until(&answer, Duration::from_secs(9))).await;
+    // In the journal, so "why couldn't my phone connect" can be looked up afterwards.
+    let result = match sent {
+        Ok(Ok(())) => format!("answered with {count} addresses"),
+        Ok(Err(e)) => format!("couldn't answer: {e}"),
+        Err(e) => format!("couldn't answer: {e}"),
+    };
+    let before = msg["last"].as_str().map(|l| format!(". Its previous attempt: {l}")).unwrap_or_default();
+    eprintln!("ripple: a phone knocked from {} addresses, {result}{before}", targets.len());
 }

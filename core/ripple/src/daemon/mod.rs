@@ -134,7 +134,7 @@ pub struct Daemon {
     pub codes: Mutex<Vec<(String, u64)>>,
     pub pending: Mutex<HashMap<String, PairRequest>>,
     pub public_addrs: Mutex<Vec<String>>,
-    pub endpoint: Mutex<Option<quinn::Endpoint>>,
+    pub endpoint: Mutex<Option<(quinn::Endpoint, Arc<crate::stun::Stun>)>>,
     pub doorbell_state: Mutex<(bool, String)>,
     pub seen_nonces: Mutex<Vec<String>>,
     /// Environment from the desktop session (DISPLAY, SSH_AUTH_SOCK…) for new sessions.

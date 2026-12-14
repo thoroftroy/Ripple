@@ -1,5 +1,16 @@
 # Ripple changelog
 
+## v0.10.1
+
+- **Connecting away from home works on more networks.** Over IPv4, neither side knew the address its router or phone carrier shows to the internet, so there was no way through without IPv6 on both ends. Both now look it up (with a public STUN server from Google or Cloudflare, which sees only that some device asked) and tell each other. In a test with a home router and a carrier network in between, 0.10.0 failed every time and this connects in under 2 seconds
+- **Retrying no longer makes it worse.** Waiting for the computer's answer took up to 30 requests per attempt, and the doorbell relay refuses requests after about 60. After a few failed attempts the phone could no longer hear an answer. An attempt now takes about 3 requests, and one that fails is repeated
+- The computer keeps the way open for 8 seconds instead of 2, repeats an answer that didn't get out, and no longer misses a knock when a check of the relay fails
+- Switching between Wi-Fi and mobile data starts a new attempt at once instead of finishing the old one first
+- Opening Ripple checks that the connection still works and reconnects within seconds if it doesn't. While Ripple is open it tries again at least every 20 seconds (it could wait 15 minutes before), or every minute after ten failures
+- When the computer is on but the network blocks the way, Ripple says that, instead of that the computer may be off or asleep
+- In Files, tapping a note in a folder that is kept in sync opens the synced copy in Scribble, so edits go back to the computer
+- Update Ripple on the computer too (Ripple for Linux 0.1.35): most of this needs both sides. The computer's journal now says when a phone knocked and why its last attempt failed
+
 ## v0.10.0
 
 - **Edit whole computer folders in Scribble.** In Files, open a folder and tap "Edit this folder in Scribble" (or start from Scribble). Ripple keeps a copy on the phone and both sides stay the same: edits on the phone reach the computer in about a second, and changes on the computer reach the phone the same way. Subfolders, empty folders, renames and deletes are included

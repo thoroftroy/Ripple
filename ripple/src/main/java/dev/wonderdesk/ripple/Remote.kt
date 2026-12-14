@@ -73,7 +73,7 @@ object Ripple {
 
     fun setOnScreen(v: Boolean) {
         onScreen = v
-        synchronized(this) { links.values.toList() }.forEach { if (v) { it.resumeTerminals(); it.retrySoon() } else it.pauseTerminals() }
+        synchronized(this) { links.values.toList() }.forEach { if (v) { it.resumeTerminals(); it.retrySoon(); it.checkAlive() } else it.pauseTerminals() }
     }
 
     /** The screen came on: computers that could not be reached try again now instead of at their next (slow) retry. */
@@ -81,6 +81,8 @@ object Ripple {
 
     /** The phone switched networks: drop paths that can't follow and reconnect at once. */
     fun networkChanged() {
+        // An attempt under way told the computer this phone's old addresses: start over with the new ones.
+        if (ready) runCatching { Native.giveUp() }
         synchronized(this) { links.values.toList() }.forEach { it.reconnectNow() }
     }
 }
@@ -160,6 +162,19 @@ class Link(var computer: Computer) {
         } else wake.trySend(Unit)
     }
 
+    /** Ripple came on screen: a connection that died while the phone slept looks fine until it is used, so ask the computer
+     *  something small and reconnect if nothing comes back, instead of showing a frozen screen for up to a minute. */
+    fun checkAlive() {
+        val h = handle
+        if (!wanted || h == 0L) return
+        scope.launch {
+            val late = Watchdog.schedule({ if (handle == h) reconnectNow() }, 6, java.util.concurrent.TimeUnit.SECONDS)
+            // An answer of any kind, even "unknown request", means the connection works.
+            runCatching { Native.request(h, JSONObject().put("op", "stat").put("path", "/").toString()) }
+            late.cancel(false)
+        }
+    }
+
     /** Cuts a retry wait short. Leaves a live connection alone. */
     fun retrySoon() { if (wanted && handle == 0L) wake.trySend(Unit) }
 
@@ -175,7 +190,8 @@ class Link(var computer: Computer) {
                 // unreachable is tried less and less often: half a minute at first, then a few minutes, then every fifteen
                 // (every thirty with the screen off). Opening Ripple, the screen coming on or a network change still retries at once.
                 val screen = screenOn()
-                val cap = when { attempt <= 3 -> if (screen) 30 else 300; attempt <= 8 -> if (screen) 120 else 600; else -> if (screen) 900 else 1800 }
+                // While you are looking at Ripple it never waits long: at most 20 seconds, or a minute once it has failed for a while.
+                val cap = when { Ripple.onScreen -> if (attempt <= 10) 20 else 60; attempt <= 3 -> if (screen) 30 else 300; attempt <= 8 -> if (screen) 120 else 600; else -> if (screen) 900 else 1800 }
                 val wait = minOf(cap, 2 shl minOf(attempt, 8)).toLong()
                 lastError = e.message ?: ""
                 state.value = LinkState.Offline(e.message ?: "Couldn't connect", System.currentTimeMillis() + wait * 1000)
@@ -475,6 +491,8 @@ object Presence {
         val off = Store.poweredOffAt(Ripple.app, c.fp)
         return when {
             phoneOffline() -> "This phone is offline" to "Ripple can't reach ${c.name} until the phone has Wi-Fi or mobile data again. It reconnects by itself."
+            // It heard us and answered, so it is certainly on: don't send the person to check its power button.
+            error.contains("is on and answered", true) -> "${c.name} is on, but this network blocks the way" to "It answered, but no direct connection could be made between its network and the one this phone is on. Switching between Wi-Fi and mobile data usually helps."
             off > 0 && now - off < 24 * 3600_000L -> "${c.name} was shut down" to "Shut down from this phone at ${clock(off)}. Press its power button to turn it on."
             slept > 0 && now - slept < 24 * 3600_000L -> "${c.name} is asleep" to "Put to sleep from this phone at ${clock(slept)}. Tap Wake while you are on the same network, or press its power button."
             error.contains("doorbell relay", true) -> "Can't reach the relay" to "This phone is online, but the relay that finds ${c.name} away from home didn't answer. On the same Wi-Fi it still connects directly."

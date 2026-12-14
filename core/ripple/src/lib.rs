@@ -5,6 +5,7 @@ pub mod doorbell;
 pub mod identity;
 pub mod net;
 pub mod proto;
+pub mod stun;
 pub mod tls;
 pub mod util;
 pub mod client;

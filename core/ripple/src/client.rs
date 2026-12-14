@@ -1,6 +1,7 @@
 //! Connecting to a computer: tries every known path at once and keeps the first that works.
 //! Home network → direct internet (IPv6 / mapped port) → doorbell-assisted hole punching.
 
+use crate::doorbell::DoorbellInfo;
 use crate::identity::Identity;
 use crate::net::{self, ComputerInfo};
 use crate::proto::{self, Frame};
@@ -149,8 +150,56 @@ where
     }
 }
 
-/// Fresh attempts to an address the computer is punching towards, lined up with its own packets (sent at 0, 0.3, 0.9 and 2 s).
-const PUNCH_RETRIES: [u64; 5] = [0, 150, 450, 1050, 2200];
+/// Fresh attempts to an address the computer is punching towards, while it keeps sending packets of its own (for about 8 s).
+const PUNCH_RETRIES: [u64; 7] = [0, 150, 450, 1050, 2200, 4000, 6500];
+
+/// Why the last attempt failed, told to the computer with the next knock so the cause can be read in its journal. Sent along
+/// instead of as a message of its own: the relay allows each network only 250 messages a day.
+static LAST_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// This device's addresses for a knock: what the internet sees first, then those of its network cards.
+fn my_addresses(public: Vec<SocketAddr>, port: u16) -> Vec<String> {
+    let mut all: Vec<String> = public.into_iter().map(|a| a.to_string()).collect();
+    for a in net::local_ips().into_iter().map(|ip| net::fmt_addr(ip, port)) {
+        if !all.contains(&a) {
+            all.push(a);
+        }
+    }
+    all
+}
+
+/// Posts a knock and waits for the computer's answer to it: its addresses, or None when it stays quiet.
+/// Two requests in all (plus one check in case the open request got stuck), see [DoorbellInfo::wait_for].
+async fn knock_and_listen(bell: &DoorbellInfo, knock: Value, port: u16, patience: Duration) -> Result<Option<Vec<SocketAddr>>> {
+    let nonce = knock["nonce"].as_str().unwrap_or_default().to_string();
+    let since = crate::util::now_secs().saturating_sub(5);
+    let b = bell.clone();
+    tokio::task::spawn_blocking(move || b.ring_until(&knock, Duration::from_secs(8))).await??;
+    let wanted = move |m: &Value| m["t"] == "answer" && m["nonce"] == nonce.as_str();
+    let (b, w) = (bell.clone(), wanted.clone());
+    let live = tokio::task::spawn_blocking(move || b.wait_for(since, patience, w));
+    // Some networks hold back a response that is still open: ask once or twice in the ordinary way too.
+    let b = bell.clone();
+    let checks = async move {
+        for wait in [5u64, 6] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            let (b, w) = (b.clone(), wanted.clone());
+            if let Ok(Ok(msgs)) = tokio::task::spawn_blocking(move || b.poll(since)).await {
+                if let Some(m) = msgs.into_iter().find(|m| w(m)) {
+                    return m;
+                }
+            }
+        }
+        std::future::pending().await
+    };
+    let answer = tokio::select! {
+        r = live => r.ok().flatten(),
+        m = checks => Some(m),
+    };
+    let Some(m) = answer else { return Ok(None) };
+    let list: Vec<String> = m["addrs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    Ok(Some(resolve_all(&list, port).await))
+}
 
 /// Connects to a paired computer. `status` receives short progress messages for the UI.
 ///
@@ -159,7 +208,7 @@ const PUNCH_RETRIES: [u64; 5] = [0, 150, 450, 1050, 2200];
 /// has answered after a moment the doorbell is rung while the direct attempts keep going. When the
 /// computer answers the doorbell, new attempts are fired in step with the packets it sends.
 pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut status: impl FnMut(String)) -> Result<Client> {
-    let ep = net::endpoint(0, None)?;
+    let (ep, stun) = net::endpoint(0, None)?;
     let cfg = tls::client_config(id, Some(info.fp.clone()))?;
     let mut list: Vec<String> = info.addrs.clone();
     list.extend(extra.iter().cloned());
@@ -205,12 +254,13 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
     }
     let my_fp = id.fingerprint();
     let my_port = ep.local_addr()?.port();
-    let mine: Vec<String> = net::local_ips().into_iter().map(|ip| net::fmt_addr(ip, my_port)).collect();
     let nonce = hex::encode(crate::util::random_bytes(8));
     let bell = info.doorbell.clone();
     // At home a direct path answers within a fraction of a second; past this, start the doorbell too.
     let bell_at = tokio::time::Instant::now() + if has_direct_addresses { Duration::from_millis(700) } else { Duration::ZERO };
     let mut bell_rung = false;
+    let mut answered = false;
+    let mut mismatch: Option<anyhow::Error> = None;
     let mut tx = Some(tx);
     if bell.is_none() {
         tx = None;
@@ -229,7 +279,9 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
                 Some(Ok(Err(e))) => {
                     let m = explain(&e);
                     if m != e.to_string() {
-                        break Err(e);
+                        // Away from home another computer can have the address ours has at home. Keep looking for the right one.
+                        mismatch = Some(e);
+                        continue;
                     }
                     if !errs.contains(&e.to_string()) {
                         errs.push(e.to_string());
@@ -246,6 +298,8 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
                 },
                 Some(Heard::Answer(list)) => {
                     status(format!("{} answered. Opening a path…", info.name));
+                    answered = true;
+                    deadline = deadline.max(tokio::time::Instant::now() + Duration::from_secs(12));
                     for a in list {
                         if !tried.contains(&a) {
                             tried.push(a);
@@ -263,31 +317,19 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
                 status("Not at home: ringing the doorbell…".into());
                 let b = bell.clone().unwrap();
                 let tx = tx.take().unwrap();
-                let knock = json!({"t": "knock", "from": my_fp, "addrs": mine, "nonce": nonce, "ts": crate::util::now_secs()});
-                let nonce = nonce.clone();
-                let port = info.port;
-                deadline = deadline.max(tokio::time::Instant::now() + Duration::from_secs(15));
+                let (stun, my_fp, nonce, port) = (stun.clone(), my_fp.clone(), nonce.clone(), info.port);
+                deadline = deadline.max(tokio::time::Instant::now() + Duration::from_secs(20));
                 helpers.push(tokio::spawn(async move {
-                    let since = crate::util::now_secs().saturating_sub(2);
-                    let b2 = b.clone();
-                    match tokio::task::spawn_blocking(move || b2.ring(&knock)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => { let _ = tx.send(Heard::BellFailed(e.to_string())).await; return; }
-                        Err(e) => { let _ = tx.send(Heard::BellFailed(e.to_string())).await; return; }
+                    let public = stun.public_addrs(Duration::from_millis(1200)).await;
+                    let mut knock = json!({"t": "knock", "from": my_fp, "addrs": my_addresses(public, my_port), "nonce": nonce, "ts": crate::util::now_secs()});
+                    if let Some(l) = LAST_FAILURE.lock().unwrap().take() {
+                        knock["last"] = json!(l);
                     }
-                    for _ in 0..30 {
-                        let b = b.clone();
-                        if let Ok(Ok(msgs)) = tokio::task::spawn_blocking(move || b.poll(since)).await {
-                            for m in msgs {
-                                if m["t"] == "answer" && m["nonce"] == nonce.as_str() {
-                                    let list: Vec<String> = m["addrs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                                    let _ = tx.send(Heard::Answer(resolve_all(&list, port).await)).await;
-                                    return;
-                                }
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                    }
+                    let _ = match knock_and_listen(&b, knock, port, Duration::from_secs(18)).await {
+                        Ok(Some(list)) => tx.send(Heard::Answer(list)).await,
+                        Ok(None) => Ok(()),
+                        Err(e) => tx.send(Heard::BellFailed(e.to_string())).await,
+                    };
                 }));
             },
             _ = tokio::time::sleep_until(deadline) => {
@@ -297,8 +339,13 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
     };
     helpers.iter().for_each(|h| h.abort());
     set.abort_all();
+    let outcome = match (outcome, mismatch) {
+        (Err(_), Some(e)) if !answered => Err(e),
+        (o, _) => o,
+    };
     match outcome {
         Ok((conn, a, via_bell)) => {
+            *LAST_FAILURE.lock().unwrap() = None;
             let via = if via_bell { format!("{} via doorbell", describe(&a)) } else { describe(&a) };
             Ok(Client { endpoint: ep, conn, via, remote: a })
         }
@@ -310,12 +357,13 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
             }
             match &bell {
                 None => bail!("Couldn't reach {}. Is it on and running Ripple?", info.name),
-                Some(b) => {
-                    // Tell the computer why, over the same encrypted doorbell, so the cause can be read there.
-                    let report = json!({"t": "diag", "from": my_fp, "nonce": nonce, "tried": mine, "errors": detail, "ts": crate::util::now_secs()});
-                    let b2 = b.clone();
-                    let _ = tokio::task::spawn_blocking(move || b2.ring(&report)).await;
-                    bail!("Couldn't reach {}. It may be off or asleep, or its network blocks the path. Details: {detail}", info.name)
+                Some(_) => {
+                    *LAST_FAILURE.lock().unwrap() = Some(format!("{} ({} addresses tried: {detail})", if answered { "answered, but no path opened" } else { "no answer heard" }, tried.len()));
+                    // The app shows its own words for these, so keep "is on and answered" and "doorbell relay" in them.
+                    if answered {
+                        bail!("{} is on and answered, but the network between you blocked every path to it. Details: {detail}", info.name)
+                    }
+                    bail!("Couldn't reach {}. It didn't answer the doorbell, so it may be off, asleep or without internet. Details: {detail}", info.name)
                 }
             }
         }
@@ -327,8 +375,9 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
 #[allow(clippy::too_many_arguments)]
 async fn knock_and_race(
     ep: &quinn::Endpoint,
+    stun: &crate::stun::Stun,
     cfg: &quinn::ClientConfig,
-    bell: &crate::doorbell::DoorbellInfo,
+    bell: &DoorbellInfo,
     my_fp: &str,
     pair_code: Option<&str>,
     addrs: Vec<SocketAddr>,
@@ -339,58 +388,35 @@ async fn knock_and_race(
     let my_port = ep.local_addr()?.port();
     // Every address we have: the computer sends packets to each, which opens its firewall (and the
     // home router's) for our packets coming back. This also gets through a computer firewall at home.
-    let mine: Vec<String> = net::local_ips().into_iter().map(|ip| net::fmt_addr(ip, my_port)).collect();
-    let nonce = hex::encode(crate::util::random_bytes(8));
-    let mut knock = json!({"t": "knock", "from": my_fp, "addrs": mine, "nonce": nonce, "ts": crate::util::now_secs()});
+    let mine = my_addresses(stun.public_addrs(Duration::from_millis(1200)).await, my_port);
+    let mut knock = json!({"t": "knock", "from": my_fp, "addrs": mine, "nonce": hex::encode(crate::util::random_bytes(8)), "ts": crate::util::now_secs()});
     if let Some(code) = pair_code {
         knock["pair_proof"] = json!(crate::util::hmac_hex(crate::util::normalise_code(code).as_bytes(), &[b"knock", my_fp.as_bytes()]));
     }
-    let since = crate::util::now_secs().saturating_sub(2);
-    {
-        let bell = bell.clone();
-        let knock = knock.clone();
-        tokio::task::spawn_blocking(move || bell.ring(&knock)).await??;
-    }
-    let (tx, rx) = tokio::sync::mpsc::channel(4);
-    let poller = {
-        let bell = bell.clone();
-        let nonce = nonce.clone();
-        tokio::spawn(async move {
-            for _ in 0..16 {
-                let b = bell.clone();
-                if let Ok(Ok(msgs)) = tokio::task::spawn_blocking(move || b.poll(since)).await {
-                    for m in msgs {
-                        if m["t"] == "answer" && m["nonce"] == nonce.as_str() {
-                            let list: Vec<String> = m["addrs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                            let resolved = resolve_all(&list, port).await;
-                            let _ = tx.send(resolved).await;
-                            return;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(600)).await;
-            }
-        })
-    };
     status(format!("Opening a path to {name}…"));
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let r = race(ep, cfg, addrs, Some(rx), Duration::from_secs(14)).await;
-    poller.abort();
-    match r {
-        Ok(x) => Ok(x),
-        Err(e) => {
-            let msg = explain(&e);
-            // Tell the computer why, over the same encrypted doorbell, so the cause can be read there.
-            let detail = e.to_string();
-            let report = json!({"t": "diag", "from": my_fp, "nonce": nonce, "tried": mine, "errors": detail, "ts": crate::util::now_secs()});
-            let b2 = bell.clone();
-            let _ = tokio::task::spawn_blocking(move || b2.ring(&report)).await;
-            if msg != detail {
-                bail!(msg)
-            }
-            bail!("Couldn't reach {name}. It may be off or asleep, or its network blocks the path. Details: {detail}")
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let b = bell.clone();
+    let listener = tokio::spawn(async move {
+        if let Some(list) = knock_and_listen(&b, knock, port, Duration::from_secs(16)).await? {
+            let _ = tx.send(list).await;
         }
+        anyhow::Ok(())
+    });
+    let r = race(ep, cfg, addrs, Some(rx), Duration::from_secs(24)).await;
+    let Err(e) = r else {
+        listener.abort();
+        return r;
+    };
+    if listener.is_finished() {
+        listener.await??; // the relay couldn't be reached: that is the reason worth telling
+    } else {
+        listener.abort();
     }
+    let (msg, detail) = (explain(&e), e.to_string());
+    if msg != detail {
+        bail!(msg)
+    }
+    bail!("Couldn't reach {name}. It may be off or asleep, or its network blocks the path. Details: {detail}")
 }
 
 impl Client {
@@ -424,7 +450,7 @@ pub async fn pair(
     bell: Option<crate::doorbell::DoorbellInfo>,
     on_compare: impl FnOnce(String),
 ) -> Result<ComputerInfo> {
-    let ep = net::endpoint(0, None)?;
+    let (ep, stun) = net::endpoint(0, None)?;
     let cfg = tls::client_config(id, pin.clone())?;
     let addrs = resolve_all(&addr.split(',').map(|s| s.trim().to_string()).collect::<Vec<_>>(), crate::DEFAULT_PORT).await;
     if addrs.is_empty() && bell.is_none() {
@@ -435,7 +461,7 @@ pub async fn pair(
         (Ok((c, _)), _, _) => c,
         (Err(_), Some(b), Some(c)) => {
             let mut quiet = |_s: String| {};
-            knock_and_race(&ep, &cfg, b, &id.fingerprint(), Some(c), addrs, crate::DEFAULT_PORT, "the computer", &mut quiet).await?.0
+            knock_and_race(&ep, &stun, &cfg, b, &id.fingerprint(), Some(c), addrs, crate::DEFAULT_PORT, "the computer", &mut quiet).await?.0
         }
         (Err(e), _, _) => bail!("Couldn't reach the computer ({}). Is Ripple running there, on the same network?", explain(&e)),
     };

@@ -159,12 +159,18 @@ pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_connect<'l>(mut env
     let r = {
         let env_ptr = &mut env as *mut JNIEnv;
         let cb_ref = &cb;
-        rt().block_on(ripple::client::connect(id, &info, &[], |s| {
+        let trying = ripple::client::connect(id, &info, &[], |s| {
             statuses.push(s.clone());
             // SAFETY: the closure runs on this same thread inside block_on, while `env` is alive.
             let e = unsafe { &mut *env_ptr };
             callback(e, cb_ref, &s);
-        }))
+        });
+        rt().block_on(async {
+            tokio::select! {
+                r = trying => r,
+                _ = GIVE_UP.notified() => Err(anyhow::anyhow!("The phone switched networks")),
+            }
+        })
     };
     match r {
         Ok(c) => {
@@ -177,6 +183,15 @@ pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_connect<'l>(mut env
             0
         }
     }
+}
+
+static GIVE_UP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Makes every connect() that is still trying give up now. For when the phone switches networks: an attempt that started on the
+/// old one told the computer addresses that no longer work.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_giveUp<'l>(_env: JNIEnv<'l>, _c: JClass<'l>) {
+    GIVE_UP.notify_waiters();
 }
 
 #[unsafe(no_mangle)]
