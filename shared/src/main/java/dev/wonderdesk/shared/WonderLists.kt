@@ -1,5 +1,9 @@
 package dev.wonderdesk.shared
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -156,12 +160,44 @@ fun SwipeActions(start: SwipeAction? = null, end: SwipeAction? = null, modifier:
     if (start == null && end == null) { Box(modifier) { content() }; return }
     val p = wonderPalette()
     val view = LocalView.current
+    // The state keeps the first function it was given, so the actions are looked up when the swipe happens. Otherwise a second swipe
+    // repeated the first one ("Turn off" again on an alarm that was already off).
+    var fired by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val startNow by rememberUpdatedState(start); val endNow by rememberUpdatedState(end)
     val state = rememberSwipeToDismissBoxState(confirmValueChange = { v ->
-        val a = when (v) { SwipeToDismissBoxValue.StartToEnd -> start; SwipeToDismissBoxValue.EndToStart -> end; else -> null }
-        if (a != null) { view.tick(); a.onSwipe() }
+        val a = when (v) { SwipeToDismissBoxValue.StartToEnd -> startNow; SwipeToDismissBoxValue.EndToStart -> endNow; else -> null }
+        if (a != null) { fired = true; view.tick(); a.onSwipe() }
         a?.destructive == true
-    }, positionalThreshold = { it * .32f })
-    SwipeToDismissBox(state, modifier = modifier, enableDismissFromStartToEnd = start != null, enableDismissFromEndToStart = end != null, backgroundContent = {
+    }, positionalThreshold = { it * .28f })
+    // A row that is still here after sliding away (brought back with Undo, or put back by the list) returns to its place.
+    LaunchedEffect(state.currentValue) { if (state.currentValue != SwipeToDismissBoxValue.Settled) { kotlinx.coroutines.delay(600); state.reset() } }
+    // While the phone is busy, most of a quick swipe's movement can go missing: the row then springs back, or the swipe even looks like
+    // a tap and opens the row. So the whole way from finger down to finger up decides, if the row itself didn't act.
+    val quick = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            fired = false
+            val slop = viewConfiguration.touchSlop
+            var dragged = false; var last = down.position; var lastStep = 0f
+            while (true) {
+                val c = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
+                val way = c.position - down.position
+                if (c.position.x != last.x) lastStep = c.position.x - last.x
+                last = c.position
+                if (c.pressed) { if (way.getDistance() > slop) dragged = true; continue }
+                val sideways = kotlin.math.abs(way.x) > slop * 2 && kotlin.math.abs(way.x) > kotlin.math.abs(way.y) * 1.5f
+                if (!dragged && sideways) c.consume()
+                // Pulling the row back before letting go still cancels.
+                if (sideways && lastStep * way.x > 0 && (!dragged || kotlin.math.abs(way.x) > size.width * .28f)) scope.launch {
+                    if (dragged) kotlinx.coroutines.delay(150) // the row's own answer comes first
+                    if (!fired) (if (way.x > 0) startNow else endNow)?.let { fired = true; view.tick(); it.onSwipe() }
+                }
+                break
+            }
+        }
+    }
+    SwipeToDismissBox(state, modifier = modifier.then(quick), enableDismissFromStartToEnd = start != null, enableDismissFromEndToStart = end != null, backgroundContent = {
         val dir = state.dismissDirection
         val a = if (dir == SwipeToDismissBoxValue.StartToEnd) start else if (dir == SwipeToDismissBoxValue.EndToStart) end else null
         val reached = state.targetValue != SwipeToDismissBoxValue.Settled

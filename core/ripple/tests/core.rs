@@ -102,7 +102,7 @@ async fn sessions_keep_running_without_viewers() {
     s.write(b"ping\r").await.unwrap();
     assert!(wait_for(&s, "got:ping").await, "screen: {}", s.peek());
     // A late viewer gets a snapshot that redraws what is on screen.
-    let snap = String::from_utf8_lossy(&s.snapshot(false)).to_string();
+    let snap = String::from_utf8_lossy(&s.snapshot(false).0).to_string();
     assert!(snap.contains("got:ping"));
     s.resize(100, 30);
     assert_eq!(s.size(), (100, 30));

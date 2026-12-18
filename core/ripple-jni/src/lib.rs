@@ -185,6 +185,20 @@ pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_connect<'l>(mut env
     }
 }
 
+/// Leaves an encrypted "wake" message on the computer's doorbell relay. A computer in check-in sleep reads it the next time it
+/// wakes for a moment and then stays awake. Returns "" when sent, or why not.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_wake<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, info: JString<'l>) -> jstring {
+    let Some(id) = ID.get() else { return out(&mut env, "not initialised") };
+    let Some(info) = jstr(&mut env, &info).and_then(|s| serde_json::from_str::<ComputerInfo>(&s).ok()) else { return out(&mut env, "bad computer details") };
+    let Some(bell) = info.doorbell else { return out(&mut env, "this computer has no doorbell") };
+    let msg = json!({"t": "wake", "from": id.fingerprint(), "nonce": ripple::util::random_bytes(8).iter().map(|b| format!("{b:02x}")).collect::<String>(), "ts": ripple::util::now_secs()});
+    match bell.ring_until(&msg, std::time::Duration::from_secs(10)) {
+        Ok(()) => out(&mut env, ""),
+        Err(e) => out(&mut env, &e.to_string()),
+    }
+}
+
 static GIVE_UP: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Makes every connect() that is still trying give up now. For when the phone switches networks: an attempt that started on the

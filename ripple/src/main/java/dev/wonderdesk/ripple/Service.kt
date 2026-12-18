@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -106,9 +107,9 @@ class RippleService : Service() {
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, n)
     }
 
-    private fun note(title: String): Notification {
+    private fun note(title: String, fp: String? = null): Notification {
         val stop = PendingIntent.getService(this, 1, Intent(this, RippleService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java).apply { if (fp != null) putExtra("computer", fp) }, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, Notifier.CH_LINK).setSmallIcon(R.drawable.ic_stat_ripple)
             .setContentTitle(title).setOnlyAlertOnce(true).setContentText("Sessions can alert you while Ripple is closed")
             .setContentIntent(open).addAction(Notification.Action.Builder(null, "Disconnect", stop).build()).setOngoing(true).build()
@@ -141,13 +142,20 @@ class RippleService : Service() {
     private var titles: kotlinx.coroutines.Job? = null
     /** The notification says what is true now: it used to say "Connected" even while the computer couldn't be reached. */
     private fun showStates() {
-        titles?.cancel()
-        val links = Ripple.active(); if (links.isEmpty()) return
+        if (titles?.isActive == true) return
+        // Asks again which computers there are whenever that changes. The list used to be fixed when the notification first appeared, so
+        // it could go on naming a computer you had left, and a computer it was still trying to reach wasn't named next to a connected one.
         titles = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
-            combine(links.map { it.state }) { now ->
-                val on = links.filterIndexed { i, _ -> now[i] is LinkState.Connected }
-                if (on.isNotEmpty()) "Connected to " + on.joinToString { it.computer.name } else "Trying to reach " + links.joinToString { it.computer.name }
-            }.distinctUntilChanged().collect { t -> runCatching { getSystemService(NotificationManager::class.java).notify(1, note(t)) } }
+            Ripple.changes.collectLatest {
+                val links = Ripple.active()
+                if (links.isEmpty()) return@collectLatest
+                combine(links.map { it.state }) { now ->
+                    val (on, off) = links.indices.partition { now[it] is LinkState.Connected }.let { (a, b) -> a.map { links[it] } to b.map { links[it] } }
+                    val title = if (on.isEmpty()) "Trying to reach " + off.joinToString { it.computer.name }
+                        else "Connected to " + on.joinToString { it.computer.name } + if (off.isEmpty()) "" else ", trying " + off.joinToString { it.computer.name }
+                    title to (on.ifEmpty { off }).first().computer.fp
+                }.distinctUntilChanged().collect { (t, fp) -> runCatching { getSystemService(NotificationManager::class.java).notify(1, note(t, fp)) } }
+            }
         }
     }
 

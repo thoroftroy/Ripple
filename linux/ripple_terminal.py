@@ -616,9 +616,7 @@ class Window(Gtk.ApplicationWindow):
         dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
                                    buttons=Gtk.ButtonsType.OK_CANCEL, text="Update and restart Ripple?")
         dialog.format_secondary_text(
-            "This closes running terminal programs and cancels active monitors. "
-            "Terminal tabs are restored, but programs such as Claude must be resumed manually. "
-            "Claude's automatic usage wait may need to be started again."
+            "Programs in your terminals keep running. This window reopens when it is done."
         )
         confirmed = dialog.run() == Gtk.ResponseType.OK
         dialog.destroy()
@@ -631,14 +629,44 @@ class Window(Gtk.ApplicationWindow):
                 update = subprocess.run([RIPPLE, "update"], capture_output=True, text=True, timeout=180)
                 if update.returncode:
                     raise RuntimeError((update.stderr or update.stdout).strip() or "Update failed")
-                restart = subprocess.run(["systemctl", "--user", "restart", "ripple.service"],
-                                         capture_output=True, text=True, timeout=30)
+                # Moves the service to the new version in place.
+                moved = subprocess.run([RIPPLE, "reload"], capture_output=True, text=True, timeout=90)
+                if moved.returncode:
+                    why = (moved.stderr or moved.stdout).strip()
+                    if "unknown request" in why:
+                        GLib.idle_add(self._ask_old_restart)
+                        return
+                    raise RuntimeError(why or "The service could not switch to the new version")
+                GLib.idle_add(self._reload_after_update)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                GLib.idle_add(self._update_failed, str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ask_old_restart(self):
+        """The running service is from before it could switch in place: it has to stop once."""
+        dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                                   buttons=Gtk.ButtonsType.OK_CANCEL, text="Restart Ripple now?")
+        dialog.format_secondary_text(
+            "The new version is installed, but the one running now can't switch to it while it runs. "
+            "Restarting closes the programs in your terminals this one time. Tabs come back, but programs such as Claude "
+            "must be resumed by hand. Later updates keep them running."
+        )
+        confirmed = dialog.run() == Gtk.ResponseType.OK
+        dialog.destroy()
+        if not confirmed:
+            self.updating = False
+            self.status.set_text("The new version is installed and starts with the next restart of Ripple")
+            return False
+        def work():
+            try:
+                restart = subprocess.run(["systemctl", "--user", "restart", "ripple.service"], capture_output=True, text=True, timeout=30)
                 if restart.returncode:
                     raise RuntimeError((restart.stderr or restart.stdout).strip() or "Service restart failed")
                 GLib.idle_add(self._reload_after_update)
             except (OSError, RuntimeError, subprocess.SubprocessError) as e:
                 GLib.idle_add(self._update_failed, str(e))
         threading.Thread(target=work, daemon=True).start()
+        return False
 
     def _update_failed(self, message):
         self.updating = False

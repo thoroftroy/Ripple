@@ -59,6 +59,87 @@ public final class TerminalView extends View {
 
     private TextSelectionCursorController mTextSelectionCursorController;
 
+    /* Looking at a terminal of another size (the computer's window): it is drawn exactly as it is there, scaled and moved under this
+     * view like a picture, instead of being squeezed into this view's columns. A point of the terminal is at point * zoom - pan. */
+    private float mZoom = 1f, mPanX, mPanY;
+    private boolean mWasMirroring;
+    /** True while the zoom follows the view's width instead of a pinch. */
+    private boolean mZoomFits = true;
+    private long mLastTyped;
+
+    public boolean isMirroring() {
+        return mTermSession != null && mTermSession.isMirroring() && mEmulator != null;
+    }
+
+    private float gridWidth() {
+        return mEmulator.mColumns * mRenderer.mFontWidth;
+    }
+
+    private float gridHeight() {
+        return mEmulator.mRows * mRenderer.mFontLineSpacing + mRenderer.mFontLineSpacingAndAscent;
+    }
+
+    /** The zoom at which the whole width is visible (never larger than normal text). */
+    private float fitZoom() {
+        return Math.min(1f, getWidth() / Math.max(1f, gridWidth()));
+    }
+
+    private void clampPan() {
+        mPanX = Math.max(0, Math.min(mPanX, gridWidth() * mZoom - getWidth()));
+        mPanY = Math.max(0, Math.min(mPanY, gridHeight() * mZoom - getHeight()));
+    }
+
+    /** Brings zoom and position in line with the terminal's size, this view's size and whether it is another window's terminal. */
+    private void settleMirror() {
+        if (mEmulator == null || getWidth() == 0) return;
+        boolean now = isMirroring();
+        if (!now) {
+            mWasMirroring = false;
+            mZoom = 1f;
+            mPanX = 0;
+            // The computer hasn't taken over this view's new height yet (the keyboard just opened): show the bottom lines.
+            mPanY = mTermSession.isRemoteSized() ? Math.max(0, gridHeight() - getHeight()) : 0;
+            return;
+        }
+        if (!mWasMirroring) {
+            mWasMirroring = true;
+            mZoomFits = true;
+        }
+        if (mZoomFits) mZoom = fitZoom();
+        mZoom = Math.max(fitZoom(), Math.min(mZoom, 2.5f));
+        clampPan();
+    }
+
+    /** Moves the picture just enough to have the cursor in view. */
+    private void showCursor() {
+        if (!isMirroring()) return;
+        float w = mRenderer.mFontWidth * mZoom, h = mRenderer.mFontLineSpacing * mZoom;
+        float x = mEmulator.getCursorCol() * w, y = (mEmulator.getCursorRow() - mTopRow) * h;
+        if (x - 2 * w < mPanX) mPanX = x - 2 * w;
+        if (x + 3 * w > mPanX + getWidth()) mPanX = x + 3 * w - getWidth();
+        if (y - h < mPanY) mPanY = y - h;
+        if (y + 3 * h > mPanY + getHeight()) mPanY = y + 3 * h - getHeight();
+        clampPan();
+    }
+
+    /** Switches between the whole window and text at its normal size around the cursor. */
+    public void toggleWholeWindow() {
+        if (!isMirroring()) return;
+        mZoomFits = !mZoomFits;
+        mZoom = mZoomFits ? fitZoom() : 1f;
+        settleMirror();
+        if (!mZoomFits) {
+            mPanX = (mEmulator.getCursorCol() + 8) * mRenderer.mFontWidth - getWidth() / 2f;
+            mPanY = (mEmulator.getCursorRow() - mTopRow) * mRenderer.mFontLineSpacing - getHeight() / 2f;
+            clampPan();
+        }
+        invalidate();
+    }
+
+    public boolean isWholeWindow() {
+        return mZoomFits;
+    }
+
     private Handler mTerminalCursorBlinkerHandler;
     private TerminalCursorBlinkerRunnable mTerminalCursorBlinkerRunnable;
     private int mTerminalCursorBlinkerRate;
@@ -177,9 +258,19 @@ public final class TerminalView extends View {
                     sendMouseEventCode(e, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
                 } else {
                     scrolledWithFinger = true;
+                    if (isMirroring()) {
+                        // First move over the picture; what is left at its top or bottom edge scrolls.
+                        float x = mPanX, y = mPanY;
+                        mPanX += distanceX;
+                        mPanY += distanceY;
+                        clampPan();
+                        distanceY -= mPanY - y;
+                        if (x != mPanX || y != mPanY) invalidate();
+                    }
                     distanceY += mScrollRemainder;
-                    int deltaRows = (int) (distanceY / mRenderer.mFontLineSpacing);
-                    mScrollRemainder = distanceY - deltaRows * mRenderer.mFontLineSpacing;
+                    float line = mRenderer.mFontLineSpacing * mZoom;
+                    int deltaRows = (int) (distanceY / line);
+                    mScrollRemainder = distanceY - deltaRows * line;
                     doScroll(e, deltaRows);
                 }
                 return true;
@@ -188,6 +279,16 @@ public final class TerminalView extends View {
             @Override
             public boolean onScale(float focusX, float focusY, float scale) {
                 if (mEmulator == null || isSelectingText()) return true;
+                if (isMirroring()) {
+                    float before = mZoom;
+                    mZoom = Math.max(fitZoom(), Math.min(mZoom * scale, 2.5f));
+                    mZoomFits = mZoom <= fitZoom() * 1.02f;
+                    mPanX = (mPanX + focusX) * (mZoom / before) - focusX;
+                    mPanY = (mPanY + focusY) * (mZoom / before) - focusY;
+                    clampPan();
+                    invalidate();
+                    return true;
+                }
                 mScaleFactor *= scale;
                 mScaleFactor = mClient.onScale(mScaleFactor);
                 return true;
@@ -540,6 +641,8 @@ public final class TerminalView extends View {
             }
         }
 
+        settleMirror();
+        if (SystemClock.uptimeMillis() - mLastTyped < 1500) showCursor();
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
         if (mTopRow < -rowsInHistory) setTopRow(-rowsInHistory);
 
@@ -626,8 +729,8 @@ public final class TerminalView extends View {
      * @return Array with the column and row.
      */
     public int[] getColumnAndRow(MotionEvent event, boolean relativeToScroll) {
-        int column = (int) (event.getX() / mRenderer.mFontWidth);
-        int row = (int) ((event.getY() - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
+        int column = (int) ((event.getX() + mPanX) / mZoom / mRenderer.mFontWidth);
+        int row = (int) (((event.getY() + mPanY) / mZoom - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
         if (relativeToScroll) {
             row += mTopRow;
         }
@@ -926,6 +1029,7 @@ public final class TerminalView extends View {
     }
 
     public void inputCodePoint(int eventSource, int codePoint, boolean controlDownFromEvent, boolean leftAltDownFromEvent) {
+        mLastTyped = SystemClock.uptimeMillis();
         if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
             mClient.logInfo(LOG_TAG, "inputCodePoint(eventSource=" + eventSource + ", codePoint=" + codePoint + ", controlDownFromEvent=" + controlDownFromEvent + ", leftAltDownFromEvent="
                 + leftAltDownFromEvent + ")");
@@ -993,6 +1097,7 @@ public final class TerminalView extends View {
 
     /** Input the specified keyCode if applicable and return if the input was consumed. */
     public boolean handleKeyCode(int keyCode, int keyMod) {
+        mLastTyped = SystemClock.uptimeMillis();
         if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) && !allowEnter()) return true;
         // Ensure cursor is shown when a key is pressed down like long hold on (arrow) keys
         if (mEmulator != null)
@@ -1074,7 +1179,12 @@ public final class TerminalView extends View {
         int newColumns = Math.max(4, (int) (viewWidth / mRenderer.mFontWidth));
         int newRows = Math.max(4, (viewHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
 
-        if (mEmulator == null || (newColumns != mEmulator.mColumns || newRows != mEmulator.mRows)) {
+        if (mEmulator != null && mTermSession.isRemoteSized()) {
+            mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
+            settleMirror();
+            showCursor();
+            invalidate();
+        } else if (mEmulator == null || (newColumns != mEmulator.mColumns || newRows != mEmulator.mRows)) {
             mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
             mEmulator = mTermSession.getEmulator();
             mClient.onEmulatorSet();
@@ -1097,6 +1207,7 @@ public final class TerminalView extends View {
             setTopRow(topRow);
 
             scrollTo(0, 0);
+            settleMirror();
             invalidate();
         }
     }
@@ -1112,7 +1223,19 @@ public final class TerminalView extends View {
                 mTextSelectionCursorController.getSelectors(sel);
             }
 
-            mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+            if (mZoom == 1f && mPanX == 0 && mPanY == 0 && !isMirroring()) {
+                mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+            } else {
+                int saved = canvas.save();
+                // The view isn't clipped by what it sits in: without this the fill covers the rest of the screen too.
+                canvas.clipRect(0, 0, getWidth(), getHeight());
+                canvas.drawColor(mEmulator.mColors.mCurrentColors[com.termux.terminal.TextStyle.COLOR_INDEX_BACKGROUND]);
+                canvas.translate(-mPanX, -mPanY);
+                canvas.scale(mZoom, mZoom);
+                canvas.clipRect(0, 0, Math.max(gridWidth(), 1f), gridHeight());
+                mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+                canvas.restoreToCount(saved);
+            }
 
             // render the text selection handles
             renderTextSelection();
@@ -1128,22 +1251,22 @@ public final class TerminalView extends View {
     }
 
     public int getCursorX(float x) {
-        return (int) (x / mRenderer.mFontWidth);
+        return (int) ((x + mPanX) / mZoom / mRenderer.mFontWidth);
     }
 
     public int getCursorY(float y) {
-        return (int) (((y - 40) / mRenderer.mFontLineSpacing) + mTopRow);
+        return (int) ((((y + mPanY) / mZoom - 40) / mRenderer.mFontLineSpacing) + mTopRow);
     }
 
     public int getPointX(int cx) {
         if (cx > mEmulator.mColumns) {
             cx = mEmulator.mColumns;
         }
-        return Math.round(cx * mRenderer.mFontWidth);
+        return Math.round(cx * mRenderer.mFontWidth * mZoom - mPanX);
     }
 
     public int getPointY(int cy) {
-        return Math.round((cy - mTopRow) * mRenderer.mFontLineSpacing);
+        return Math.round((cy - mTopRow) * mRenderer.mFontLineSpacing * mZoom - mPanY);
     }
 
     public int getTopRow() {

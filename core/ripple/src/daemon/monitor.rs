@@ -1,5 +1,6 @@
 //! One-shot monitors owned by the daemon. They are deliberately not restored
 //! after a daemon restart: an old action must never run against a new session.
+//! (Moving to an updated version keeps the sessions, so there they carry on.)
 use super::{Daemon, session::Session};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -142,6 +143,36 @@ impl Monitors {
         json!({"monitors": self.items.lock().unwrap().values().cloned().collect::<Vec<_>>()})
     }
 
+    /// The active monitors, for the next version to carry on with after an update.
+    pub fn handover(&self) -> Value {
+        json!({"next": self.next.load(Ordering::Relaxed), "items": self.items.lock().unwrap().values().cloned().collect::<Vec<_>>()})
+    }
+
+    /// Carries on with the monitors of the version before this one. Safe here, unlike after a restart: the sessions are the same ones.
+    pub fn take_over(d: &Arc<Daemon>, v: &Value) {
+        for old in v["items"].as_array().into_iter().flatten() {
+            let Some(id) = old["id"].as_u64().filter(|i| *i > 0) else { continue };
+            if old["status"] != "watching" && old["status"] != "countdown" {
+                d.monitors.items.lock().unwrap().insert(id, old.clone());
+                continue;
+            }
+            let subjects = old["sessions"].as_array().cloned().unwrap_or_default();
+            let mut req = old.clone();
+            req["sessions"] = json!(subjects.iter().map(|s| s["id"].clone()).collect::<Vec<_>>());
+            // Already seen working: finishing now still counts.
+            req["was_busy"] = json!(subjects.iter().filter(|s| s["status"] != "Starting").map(|s| s["id"].clone()).collect::<Vec<_>>());
+            req["until_hours"] = match old["until"].as_u64() { Some(t) => json!((t.saturating_sub(crate::util::now_secs()).max(1)) as f64 / 3600.0), None => json!(0) };
+            d.monitors.next.store(id - 1, Ordering::Relaxed);
+            let r = Self::start(d, &req);
+            let mut items = d.monitors.items.lock().unwrap();
+            match items.get_mut(&id).filter(|_| r["ok"] == true) {
+                Some(item) => for k in ["created", "nudges", "log", "paused"] { if !old[k].is_null() { item[k] = old[k].clone(); } },
+                None => { let mut gone = old.clone(); gone["status"] = json!("failed"); gone["result"] = json!({"ok": false, "reason": r["error"]}); items.insert(id, gone); }
+            }
+        }
+        d.monitors.next.fetch_max(v["next"].as_u64().unwrap_or(0), Ordering::Relaxed);
+    }
+
     pub fn cancel(&self, id: u64) -> Value {
         let mut items = self.items.lock().unwrap();
         match items.get_mut(&id) {
@@ -240,11 +271,15 @@ impl Monitors {
             }
             subjects.push(Watched::new(session));
         }
+        if let Some(busy) = req["was_busy"].as_array() {
+            for w in &mut subjects { w.busy = busy.iter().any(|b| b.as_u64() == Some(w.session.id as u64)); }
+        }
         let id = d.monitors.next.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut items = d.monitors.items.lock().unwrap();
             let mut item = json!({"id": id, "mode": mode, "condition": condition, "action": action,
-                "status": "watching", "sessions": [], "created": crate::util::now_secs()});
+                "status": "watching", "sessions": subjects.iter().map(|s| json!({"id": s.session.id, "name": s.session.display_name(), "status": s.label})).collect::<Vec<_>>(),
+                "created": crate::util::now_secs(), "command": command});
             if action == "nudge" {
                 let message = req["message"].as_str().unwrap_or("").trim();
                 let message = if message.is_empty() { DEFAULT_NUDGE } else { message };
@@ -337,7 +372,7 @@ impl Monitors {
                     let text = format!("Monitor condition met: {names}");
                     let _ = d.events.send(json!({"event": "attention", "session": 0, "name": "Ripple Monitor", "text": text, "kind": "message"}));
                     let result = match action.as_str() {
-                        "sleep" => super::stats::power("sleep"),
+                        "sleep" => super::stats::power(&d, "sleep", &json!({})),
                         "command" => match std::process::Command::new("/bin/sh").args(["-lc", &command])
                             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
                             .stderr(std::process::Stdio::null()).spawn() {

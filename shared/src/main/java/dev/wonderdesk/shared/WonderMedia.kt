@@ -115,12 +115,13 @@ fun HudButton(icon: ImageVector, desc: String, c: PlayerChrome, size: Dp = 44.dp
 @Composable
 fun Scrubber(value: Float, c: PlayerChrome, modifier: Modifier, onSeek: (Float) -> Unit) {
     var dragging by remember { mutableStateOf<Float?>(null) }
+    val seek by rememberUpdatedState(onSeek); val at by rememberUpdatedState(value)
     val v = (dragging ?: value).coerceIn(0f, 1f)
     Box(modifier.height(30.dp).pointerInput(Unit) {
-        detectTapGestures { o -> onSeek((o.x / size.width).coerceIn(0f, 1f)) }
+        detectTapGestures { o -> seek((o.x / size.width).coerceIn(0f, 1f)) }
     }.pointerInput(Unit) {
-        detectHorizontalDragGestures(onDragStart = { o -> dragging = (o.x / size.width).coerceIn(0f, 1f) }, onDragEnd = { dragging?.let(onSeek); dragging = null }, onDragCancel = { dragging = null }) { ch, d ->
-            ch.consume(); dragging = ((dragging ?: value) + d / size.width).coerceIn(0f, 1f); onSeek(dragging!!)
+        detectHorizontalDragGestures(onDragStart = { o -> dragging = (o.x / size.width).coerceIn(0f, 1f) }, onDragEnd = { dragging?.let(seek); dragging = null }, onDragCancel = { dragging = null }) { ch, d ->
+            ch.consume(); dragging = ((dragging ?: at) + d / size.width).coerceIn(0f, 1f); seek(dragging!!)
         }
     }.drawBehind {
         val h = 7.dp.toPx(); val y = size.height / 2 - h / 2; val r = CornerRadius(h / 2)
@@ -214,14 +215,18 @@ fun ZoomableImage(image: ImageBitmap?, description: String?, onTap: () -> Unit, 
         .pointerInput(image, onDismiss != null) {
             val slop = viewConfiguration.touchSlop
             awaitEachGesture {
-                awaitFirstDown(requireUnconsumed = false)
+                val began = awaitFirstDown(requireUnconsumed = false).uptimeMillis
+                var lastAt = began
                 var mode = 0 // 0 deciding, 1 zoom/pan, 2 swipe-to-close, 3 leave it to the pager
                 var travel = Offset.Zero
                 do {
                     val ev = awaitPointerEvent()
                     if (ev.changes.any { it.isConsumed }) { if (mode == 0) mode = 3 }
                     val fingers = ev.changes.count { it.pressed }
+                    lastAt = ev.changes.maxOf { it.uptimeMillis }
                     val pan = ev.calculatePan(); val zoom = ev.calculateZoom()
+                    // A second finger always means zoom, also when the first one had already started to move the page.
+                    if (fingers >= 2 && mode == 3) mode = 1
                     if (mode == 0) {
                         if (fingers >= 2) mode = 1 else {
                             travel += pan
@@ -255,7 +260,9 @@ fun ZoomableImage(image: ImageBitmap?, description: String?, onTap: () -> Unit, 
                     }
                 } while (ev.changes.any { it.pressed })
                 if (mode == 2) {
-                    if (kotlin.math.abs(drag.value) > box.height * .16f) onDismiss?.invoke()
+                    // Far enough, or a quick flick.
+                    val far = kotlin.math.abs(drag.value); val speed = far / (lastAt - began).coerceAtLeast(1) // px per ms
+                    if (far > box.height * .16f || (far > box.height * .04f && speed > .9f * density)) onDismiss?.invoke()
                     else scope.launch { drag.animateTo(0f, spring(dampingRatio = .8f, stiffness = 500f)) { onDismissProgress((kotlin.math.abs(value) / (box.height * .4f)).coerceIn(0f, 1f)) } }
                 }
                 if (scale < 1f) zoomTo(1f, Offset.Zero)

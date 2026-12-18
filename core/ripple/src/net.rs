@@ -31,6 +31,9 @@ pub struct ComputerInfo {
     /// Hardware addresses of the computer's network cards (wired first), for waking it with a magic packet.
     #[serde(default)]
     pub macs: Vec<String>,
+    /// The computer may set its wake alarm (`ripple wake-setup` was run), so it can sleep on a timer or check in while asleep.
+    #[serde(default)]
+    pub wake_alarm: bool,
 }
 
 pub fn is_global_v6(ip: &Ipv6Addr) -> bool {

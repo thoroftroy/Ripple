@@ -1,5 +1,31 @@
 # Ripple changelog
 
+## v0.11.0
+
+For the computer: Ripple for Linux 0.1.38.
+
+- Typing quickly in remote desktop no longer doubles or drops letters
+- **Terminals that are open on the computer look right on the phone.** A terminal has one size, and the phone used to draw output meant for the computer's window into its own narrower one, which broke up OpenCode and other full-screen programs. The phone now shows the computer's window exactly as it is: pinch or tap Whole window to zoom, drag to move around, and type from either side. Opening it on the phone never resizes the computer's window
+- **Fit to phone** gives the terminal the phone's size instead, for as long as you want it. A terminal that is only open on the phone fits it by itself
+- **Update Ripple on the computer from the phone.** A banner appears when there is a new version, and it is always in the terminal's menu. It shows each step, tries the new version before switching to it, and goes back if something is wrong. Programs in the terminals keep running and the phone reconnects by itself. The first update from 0.1.37 or older still has to restart Ripple once, and it asks before doing so
+- `ripple reload` does the same from the command line, and the desktop window's update button uses it
+- **Remote desktop is much faster.** Only the parts of the screen that changed are sent, at the size the phone shows them, and the phone confirms each picture, so a slow connection no longer falls further and further behind. Quality drops while much is moving and returns when it stops
+- **Zoom that stays sharp**, by pinching or with buttons: the visible part is sent at the computer's full resolution. In trackpad mode the view follows the pointer
+- **The keyboard button works**, next to Keys, Windows and zoom in a bar under the picture
+- **Windows panel for i3:** go to a workspace, send a window there, focus, move, resize, full screen, float, tabs, close, or open a program. Tapping a window focuses it and zooms to it. Three fingers sideways go to the next workspace
+- In trackpad mode, tap and then drag to hold the button, for moving windows and selecting text. Two fingers scroll even when zoomed in
+- The connection notification follows the computers you are really connected to. Its list was fixed when it first appeared, and it left out a computer it was still trying to reach
+
+## v0.10.3
+
+- **Choose how the computer sleeps.** Sleep now asks two things:
+  - **Check in while asleep:** never, every 5, 10 or 30 minutes, every 1 or 3 hours, or your own number. At each check-in the computer wakes for a few seconds, sees whether you pressed Wake, and goes back to sleep if you didn't. Wake leaves the request on the doorbell relay (encrypted, like a knock), so it works on mobile data and any Wi-Fi, with no other device at home. Fewer check-ins mean fewer wake-ups but a longer wait after Wake
+  - **Wake up by itself after:** never, 30 minutes, 1, 2, 4 or 8 hours, or your own number. It sleeps without waking until then
+  - With both on Never it is plain sleep, as before. The phone remembers your choice for each computer
+- Needs Ripple for Linux 0.1.37 and one setup command on the computer: `ripple wake-setup`. It asks for your password once, to let Ripple set the computer's wake alarm. On the computer, `ripple sleep --every 30 --for 120` does the same, and `ripple status` shows whether it is set up
+- A keypress, the power button or wake-on-LAN wakes it for good, as before. Only its own alarm sends it back to sleep
+- Sleep no longer warns about a wired network card with no cable in it
+
 ## v0.10.2
 
 - **Notes written while you're offline say so, and are sent by themselves.** The note in Scribble and the Notepads screen now say whether this phone is offline or the computer can't be reached, that the note is saved on this phone, and that it goes over once there is a connection. It is sent as soon as the computer is back, even with Ripple and Scribble closed (Android decides exactly when in that case). Needs Scribble 0.13.2

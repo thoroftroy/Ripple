@@ -12,6 +12,7 @@ Your computer's terminal, on your phone. Start something on the computer (a buil
 - **Files both ways.** Browse the computer's files from the phone, download, upload, share anything from Android with "Send to computer", and open computer files from any app through the Android file picker. `ripple send FILE` on the computer offers files to the phone. Progress shows the size, speed and time left.
 - **Android command line.** A local shell on the phone with `wd`, a command for managing the Wonderdesk suite (apps and versions, device and battery details).
 - **Notifications.** A bell or `ripple notify TEXT` on the computer shows a notification on the phone, so you know when a long job finishes.
+- **Sleep and wake from anywhere.** When you put the computer to sleep, choose whether it checks in while asleep (every 5 minutes to every few hours, or never) and whether it wakes up by itself after a set time. At a check-in it wakes for a few seconds, sees whether you pressed Wake on the phone (from any network), and sleeps again if not. On its own network wake-on-LAN wakes it at once. Run `ripple wake-setup` on the computer once (it asks for your password, to let Ripple set the wake alarm).
 - **Monitor.** Open Monitor on the computer or phone to see computer usage and watch sessions. Choose a notification, sleep, or a command to run when the chosen condition is met. Monitors run on the computer even when the phone disconnects.
 
 ### Keep it working

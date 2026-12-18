@@ -82,8 +82,8 @@ object PowerSchedules {
         var waited = 0
         while (link.state.value !is LinkState.Connected && waited < 25) { Thread.sleep(1000); waited++ }
         if (link.state.value !is LinkState.Connected) return false
-        val r = link.ask(JSONObject().put("op", "power").put("action", action))
-        if (r.isSuccess) { if (action == "sleep") Store.setSleptAt(c, fp, System.currentTimeMillis()) else if (action == "poweroff") Store.setPoweredOffAt(c, fp, System.currentTimeMillis()) }
+        val r = link.ask(if (action == "sleep") SleepChoice.request(c, fp) else JSONObject().put("op", "power").put("action", action))
+        if (r.isSuccess) { if (action == "sleep") SleepChoice.slept(c, fp, SleepChoice.every(c, fp)) else if (action == "poweroff") Store.setPoweredOffAt(c, fp, System.currentTimeMillis()) }
         return r.isSuccess
     }
 }
@@ -124,6 +124,7 @@ fun PowerManagerScreen(onBack: () -> Unit) {
     var schedules by remember { mutableStateOf(PowerSchedules.all(context)) }
     var confirm by remember { mutableStateOf<Triple<Computer, String, String>?>(null) }
     var addFor by remember { mutableStateOf<Computer?>(null) }
+    var sleepFor by remember { mutableStateOf<Computer?>(null) }
     var ecoTick by remember { mutableStateOf(0) }
     val toast: (String) -> Unit = { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
     // Look for every computer as soon as this screen opens, so each shows whether it is awake.
@@ -164,7 +165,7 @@ fun PowerManagerScreen(onBack: () -> Unit) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             WButton("Wake", { scope.launch { toast(withContext(Dispatchers.IO) { Wake.send(c) }) } }, Modifier.weight(1f), icon = WonderIcons.Bolt, kind = if (!awake) ButtonKind.Primary else ButtonKind.Secondary, enabled = !awake)
-                            WButton("Sleep", { confirm = Triple(c, "sleep", "Sleep ${c.name}?") }, Modifier.weight(1f), icon = WonderIcons.Bedtime, enabled = awake)
+                            WButton("Sleep", { sleepFor = c }, Modifier.weight(1f), icon = WonderIcons.Bedtime, enabled = awake)
                             WButton("Eco", { run(c, "eco", "${c.name} is in eco mode: screen off, low power, still reachable") }, Modifier.weight(1f), icon = WonderIcons.Speed, enabled = awake)
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -189,6 +190,17 @@ fun PowerManagerScreen(onBack: () -> Unit) {
     confirm?.let { (c, action, title) ->
         ConfirmDialog(title, when (action) { "sleep" -> "Every session stops being reachable until it wakes."; "reboot" -> "It restarts now and comes back in a minute or two. Running programs close."; else -> "It turns off completely. Waking it again needs Wake-on-LAN from power-off, or its power button." }, title.substringBefore(' '),
             { confirm = null; run(c, action, when (action) { "sleep" -> "${c.name} is going to sleep"; "reboot" -> "${c.name} is restarting"; else -> "${c.name} is shutting down" }) }, { confirm = null }, danger = action != "sleep")
+    }
+    sleepFor?.let { c ->
+        SleepDialog(c, onDismiss = { sleepFor = null }) { every, forMinutes ->
+            sleepFor = null
+            scope.launch {
+                val r = withContext(Dispatchers.IO) { Ripple.link(c.fp)?.ask(SleepChoice.request(context, c.fp, every, forMinutes)) }
+                if (r == null) { toast("Couldn't reach ${c.name}"); return@launch }
+                r.onSuccess { SleepChoice.slept(context, c.fp, every); toast("${c.name} is going to sleep. " + SleepChoice.summary(every, forMinutes)) }
+                    .onFailure { toast(friendlyError(it.message, c.name)) }
+            }
+        }
     }
     addFor?.let { c -> AddScheduleDialog(c, onDismiss = { addFor = null }) { s -> PowerSchedules.add(context, s); schedules = PowerSchedules.all(context); addFor = null } }
 }

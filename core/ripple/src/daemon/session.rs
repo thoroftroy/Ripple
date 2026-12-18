@@ -61,9 +61,32 @@ struct Inner {
     entered: bool,
 }
 
+/// What an attached window or phone receives, in order.
+#[derive(Clone, Debug)]
+pub enum Out {
+    Data(Bytes),
+    /// The terminal's size changed: everything after this is drawn for (columns, rows).
+    Size(u16, u16),
+}
+
+/// One attached window or phone, for deciding whose size the terminal has.
+struct Client {
+    id: u64,
+    /// A window on this computer (not a phone).
+    local: bool,
+    size: (u16, u16),
+    /// The phone asked for the terminal to have its own size, even while a window on the computer shows it too.
+    fit: bool,
+    /// Can show a terminal of any size. One that can't (an older phone app) gets its own size while it is being used, as it always did.
+    mirror: bool,
+    used: u64,
+}
+
 pub struct Session {
-    /// The attached client (phone or desktop window) whose window size the terminal follows: whoever typed or attached last.
-    owner: std::sync::atomic::AtomicU64,
+    clients: Mutex<Vec<Client>>,
+    uses: std::sync::atomic::AtomicU64,
+    /// Held while output is read and passed on, so a handover to a new version never loses any of it.
+    gate: Mutex<()>,
     pub id: u32,
     pub name: Mutex<String>,
     pub created: u64,
@@ -72,7 +95,7 @@ pub struct Session {
     master: Arc<AsyncFd<OwnedFd>>,
     inner: Mutex<Inner>,
     write_lock: tokio::sync::Mutex<()>,
-    tx: broadcast::Sender<Bytes>,
+    tx: broadcast::Sender<Out>,
     pub ended: watch::Sender<Option<i32>>,
     events: broadcast::Sender<Value>,
 }
@@ -138,28 +161,85 @@ impl Session {
         }
         let mut child = cmd.spawn().with_context(|| format!("couldn't start {}", s.shell))?;
         drop(pty.slave);
-        let fd = pty.master.as_raw_fd();
+        let has_command = s.command.is_some();
+        let pid = child.id() as i32;
+        let wait = move || child.wait().map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))).unwrap_or(-1);
+        Self::run(id, s.name, crate::util::now_secs(), pid, s.command, has_command, pty.master, (ws.ws_col, ws.ws_row), String::new(), &[], wait, events)
+    }
+
+    /// Takes over a session from the version of Ripple that ran before an update. Its program never noticed: same process, same terminal.
+    pub fn adopt(v: &Value, events: broadcast::Sender<Value>) -> Result<Arc<Session>> {
+        use std::os::fd::FromRawFd;
+        let raw = v["fd"].as_i64().context("no terminal in the handover")? as i32;
+        if unsafe { libc::fcntl(raw, libc::F_GETFD) } < 0 {
+            anyhow::bail!("the terminal was closed during the handover");
+        }
+        unsafe { libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let master = unsafe { OwnedFd::from_raw_fd(raw) };
+        let pid = v["pid"].as_i64().context("no program in the handover")? as i32;
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        use base64::Engine;
+        let screen = base64::engine::general_purpose::STANDARD.decode(text("screen")).unwrap_or_default();
+        let wait = move || {
+            let mut st = 0;
+            loop {
+                let r = unsafe { libc::waitpid(pid, &mut st, 0) };
+                if r == pid { break if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) }; }
+                if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted { break -1; }
+            }
+        };
+        let size = (v["cols"].as_u64().unwrap_or(80) as u16, v["rows"].as_u64().unwrap_or(24) as u16);
+        Self::run(v["id"].as_u64().unwrap_or(0) as u32, text("name"), v["created"].as_u64().unwrap_or(0), pid, v["command"].as_str().map(String::from),
+            v["entered"].as_bool().unwrap_or(false), master, size, text("title"), &screen, wait, events)
+    }
+
+    /// Everything a new version needs to carry on with this session. Output stops being read from here on (see [hold]).
+    pub fn handover(&self) -> Value {
+        use base64::Engine;
+        let fd = self.master.get_ref().as_raw_fd();
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        let mut inner = self.inner.lock().unwrap();
+        let screen = base64::engine::general_purpose::STANDARD.encode(Self::snapshot_locked(&mut inner, true));
+        json!({"id": self.id, "name": self.display_name(), "created": self.created, "pid": self.pid, "command": self.command, "fd": fd,
+            "cols": inner.cols, "rows": inner.rows, "title": inner.title, "entered": inner.entered, "screen": screen})
+    }
+
+    /// Stops reading output, after passing on what was already read. What the program writes meanwhile waits in the terminal.
+    pub fn hold(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(id: u32, name: String, created: u64, pid: i32, command: Option<String>, entered: bool, master: OwnedFd, (cols, rows): (u16, u16), title: String,
+        screen: &[u8], wait: impl FnOnce() -> i32 + Send + 'static, events: broadcast::Sender<Value>) -> Result<Arc<Session>> {
+        let fd = master.as_raw_fd();
         unsafe {
             let flags = libc::fcntl(fd, libc::F_GETFL);
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
-        let master = Arc::new(AsyncFd::new(pty.master)?);
+        let master = Arc::new(AsyncFd::new(master)?);
         let (tx, _) = broadcast::channel(2048);
         let (ended, _) = watch::channel(None);
-        let has_command = s.command.is_some();
+        let mut parser = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), HISTORY_LINES, Cb::default());
+        parser.process(screen);
+        let cb = parser.callbacks_mut();
+        cb.bell = false;
+        cb.notes.clear();
         let sess = Arc::new(Session {
-            owner: std::sync::atomic::AtomicU64::new(0),
+            clients: Mutex::new(vec![]),
+            uses: std::sync::atomic::AtomicU64::new(1),
+            gate: Mutex::new(()),
             id,
-            name: Mutex::new(s.name),
-            created: crate::util::now_secs(),
-            pid: child.id() as i32,
-            command: s.command,
+            name: Mutex::new(name),
+            created,
+            pid,
+            command,
             master,
             inner: Mutex::new(Inner {
-                parser: vt100::Parser::new_with_callbacks(nz(ws.ws_row), nz(ws.ws_col), HISTORY_LINES, Cb::default()),
-                cols: ws.ws_col,
-                rows: ws.ws_row,
-                title: String::new(),
+                parser,
+                cols,
+                rows,
+                title,
                 last_output: std::time::Instant::now(),
                 busy_since: None,
                 quiet_reported: true,
@@ -167,7 +247,7 @@ impl Session {
                 last_work: std::time::Instant::now(),
                 // The shell's own start-up output is not work either.
                 reactive_until: std::time::Instant::now() + std::time::Duration::from_secs(3),
-                entered: has_command,
+                entered,
             }),
             write_lock: tokio::sync::Mutex::new(()),
             tx,
@@ -180,14 +260,19 @@ impl Session {
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let Ok(mut guard) = s2.master.readable().await else { break };
-                let r = guard.try_io(|fd| {
-                    let n = unsafe { libc::read(fd.get_ref().as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len()) };
-                    if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
-                });
+                // Reading and passing on is one step: a handover either sees the output in the screen model or leaves it in the terminal.
+                let (r, answers) = {
+                    let _gate = s2.hold();
+                    let r = guard.try_io(|fd| {
+                        let n = unsafe { libc::read(fd.get_ref().as_raw_fd(), buf.as_mut_ptr() as *mut _, buf.len()) };
+                        if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+                    });
+                    let answers = match &r { Ok(Ok(n)) if *n > 0 => s2.on_output(&buf[..*n]), _ => vec![] };
+                    (r, answers)
+                };
                 match r {
                     Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => {
-                        let answers = s2.on_output(&buf[..n]);
+                    Ok(Ok(_)) => {
                         if !answers.is_empty() {
                             let _ = s2.write(&answers).await;
                         }
@@ -198,9 +283,7 @@ impl Session {
                 }
             }
             // A signal or a wait error is not a successful command.
-            let code = tokio::task::spawn_blocking(move || {
-                child.wait().map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))).unwrap_or(-1)
-            }).await.unwrap_or(-1);
+            let code = tokio::task::spawn_blocking(wait).await.unwrap_or(-1);
             s2.ended.send_replace(Some(code));
         });
         Ok(sess)
@@ -235,7 +318,7 @@ impl Session {
             }
             attention.extend(cb.notes.drain(..));
             // Broadcast while holding the lock so attaching clients never miss or duplicate bytes.
-            let _ = self.tx.send(Bytes::copy_from_slice(data));
+            let _ = self.tx.send(Out::Data(Bytes::copy_from_slice(data)));
             if !attention.is_empty() {
                 let recent = inner.last_attention.map(|t| now.duration_since(t).as_secs() < 4).unwrap_or(false);
                 if recent && attention.iter().all(|a| a.is_empty()) {
@@ -310,15 +393,16 @@ impl Session {
         }
     }
 
-    pub fn subscribe_with_snapshot(&self, history: bool) -> (Vec<u8>, broadcast::Receiver<Bytes>) {
+    /// The screen so far, the size it is drawn for, and everything that follows.
+    pub fn subscribe_with_snapshot(&self, history: bool) -> (Vec<u8>, (u16, u16), broadcast::Receiver<Out>) {
         let mut inner = self.inner.lock().unwrap();
         let snap = Self::snapshot_locked(&mut inner, history);
-        (snap, self.tx.subscribe())
+        (snap, (inner.cols, inner.rows), self.tx.subscribe())
     }
 
-    pub fn snapshot(&self, history: bool) -> Vec<u8> {
+    pub fn snapshot(&self, history: bool) -> (Vec<u8>, (u16, u16)) {
         let mut inner = self.inner.lock().unwrap();
-        Self::snapshot_locked(&mut inner, history)
+        (Self::snapshot_locked(&mut inner, history), (inner.cols, inner.rows))
     }
 
     fn snapshot_locked(inner: &mut Inner, history: bool) -> Vec<u8> {
@@ -393,6 +477,8 @@ impl Session {
         inner.reactive_until = std::time::Instant::now() + std::time::Duration::from_millis(2000);
         inner.cols = cols;
         inner.rows = rows;
+        // In order with the output: what was sent before this was drawn for the old size, what follows is for the new one.
+        let _ = self.tx.send(Out::Size(cols, rows));
     }
 
     /// Plain text of what the screen shows now (for previews).
@@ -401,12 +487,46 @@ impl Session {
         inner.parser.screen().contents()
     }
 
-    pub fn owner(&self) -> u64 {
-        self.owner.load(std::sync::atomic::Ordering::Relaxed)
+    fn next_use(&self) -> u64 {
+        self.uses.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn set_owner(&self, client: u64) {
-        self.owner.store(client, std::sync::atomic::Ordering::Relaxed);
+    pub fn join(&self, id: u64, local: bool, size: (u16, u16), fit: bool, mirror: bool) {
+        let used = self.next_use();
+        self.clients.lock().unwrap().push(Client { id, local, size, fit, mirror, used });
+    }
+
+    pub fn leave(&self, id: u64) {
+        self.clients.lock().unwrap().retain(|c| c.id != id);
+    }
+
+    pub fn set_client(&self, id: u64, size: Option<(u16, u16)>, fit: Option<bool>) {
+        let used = self.next_use();
+        if let Some(c) = self.clients.lock().unwrap().iter_mut().find(|c| c.id == id) {
+            if let Some(s) = size { c.size = s; }
+            if let Some(f) = fit { c.fit = f; c.used = used; }
+        }
+    }
+
+    /// This window or phone was just typed in.
+    pub fn used(&self, id: u64) {
+        let used = self.next_use();
+        if let Some(c) = self.clients.lock().unwrap().iter_mut().find(|c| c.id == id) { c.used = used; }
+    }
+
+    /// The size the terminal should have, given who is looking at it. A program draws for one size only, so one has to be picked:
+    /// a phone that asked for its own size, else the window on the computer, else the phone. Within each, whoever was used last.
+    /// A phone looking at a terminal that is open on the computer therefore never changes it; it shows the computer's window instead.
+    /// Returns that client's number, whether it is on the computer, and the size.
+    pub fn wanted_size(&self) -> Option<(u64, bool, (u16, u16))> {
+        let clients = self.clients.lock().unwrap();
+        let last = |f: &dyn Fn(&Client) -> bool| clients.iter().filter(|c| f(c)).max_by_key(|c| c.used).map(|c| (c.id, c.local, c.size));
+        let newest_is_old_app = clients.iter().max_by_key(|c| c.used).filter(|c| !c.local && !c.mirror).map(|c| (c.id, c.local, c.size));
+        last(&|c| c.fit).or(newest_is_old_app).or_else(|| last(&|c| c.local)).or_else(|| last(&|_| true))
+    }
+
+    pub fn apply_size(&self) {
+        if let Some((_, _, (c, r))) = self.wanted_size() { self.resize(c, r); }
     }
 
     pub fn size(&self) -> (u16, u16) {

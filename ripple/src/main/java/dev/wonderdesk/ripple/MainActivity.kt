@@ -247,6 +247,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         onDispose { termView?.let { v -> context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(v.windowToken, 0) } }
     }
     val connected = state is LinkState.Connected
+    var updating by rememberSaveable(fp) { mutableStateOf(false) }
+    LaunchedEffect(link, connected) { if (connected) { delay(3000); ComputerUpdate.check(link) } }
     var showMonitor by rememberSaveable(fp) { mutableStateOf(false) }
     val showUsage = remember { Store.showUsage(context) }
     val usageState by rememberUsage(link, connected, showUsage || showMonitor)
@@ -327,6 +329,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                 scope.launch { toast(withContext(Dispatchers.IO) { Wake.send(link.computer) }) }
             } else null,
             WonderMenuItem("Reconnect", WonderIcons.Refresh) { link.reconnectNow() },
+            if (connected) WonderMenuItem("Update Ripple on ${link.computer.name}", WonderIcons.Download) { updating = true } else null,
         ),
         settings = { RippleSettings() },
     ) {
@@ -353,6 +356,15 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                 }
                 else -> {}
             }
+            val newer = ComputerUpdate.ready[fp]
+            if (connected && newer != null && ComputerUpdate.runs[fp]?.phase != ComputerUpdate.Phase.RUNNING) Banner {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (newer.isEmpty()) "${link.computer.name} has an older Ripple (${link.computer.json.optString("version")})" else "Ripple $newer is ready for ${link.computer.name}", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    WButton("Later", { ComputerUpdate.ready.remove(fp) }, kind = ButtonKind.Plain)
+                    WButton("Update", { updating = true }, kind = ButtonKind.Primary)
+                }
+            }
+            ComputerUpdate.runs[fp]?.let { r -> if (r.phase == ComputerUpdate.Phase.RUNNING && !updating) Banner { LoadingStatus(r.steps.lastOrNull()?.text ?: "Updating Ripple on ${link.computer.name}", compact = true) } }
             // Session tabs.
             if (showTabs) {
                 Row(Modifier.fillMaxWidth().scrollRow().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -379,8 +391,11 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                 if (showMonitor) {
                     RippleMonitorPane(link, sessions, connected, usage) { showStats = true }
                 } else if (terminal != null) {
-                    key(terminal) {
-                        TerminalPane(terminal.session, Modifier.fillMaxSize(), mods, onViewReady = { termView = it })
+                    Column(Modifier.fillMaxSize()) {
+                        key(terminal) {
+                            MirrorBar(terminal) { termView }
+                            TerminalPane(terminal.session, Modifier.weight(1f).fillMaxWidth(), mods, onViewReady = { termView = it })
+                        }
                     }
                     if (!terminal.connected && !terminal.isEnded && state !is LinkState.Connected) {
                         Text(
@@ -428,16 +443,17 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     }
     val resumedNow = rememberIsResumed()
     LaunchedEffect(resumedNow, connected) { if (resumedNow && connected) { delay(400); ClipSync.current(context)?.let { ClipSync.toComputer(context, link, it) } } }
+    if (updating) ComputerUpdateDialog(link) { updating = false }
     if (clips) ClipHistoryDialog(link) { clips = false }
     if (showStats) usage?.let { UsageDialog(link.computer.name, it) { showStats = false } }
-    if (confirmSleep) ConfirmDialog("Sleep ${link.computer.name}?", "Every session stops being reachable until it wakes. You can wake it again from here when this phone is on the same network, or with the power button.", "Sleep", {
+    if (confirmSleep) SleepDialog(link.computer, onDismiss = { confirmSleep = false }) { every, forMinutes ->
         confirmSleep = false
         scope.launch {
-            val r = withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "power").put("action", "sleep")) }
-            if (r.isSuccess) Store.setSleptAt(context, link.computer.fp, System.currentTimeMillis())
-            toast(r.fold({ o -> "${link.computer.name} is going to sleep" + (o.optJSONArray("notes")?.let { a -> if ((0 until a.length()).any { a.getString(it).contains("could not") }) ". It may not wake from the network until Wake-on-LAN is turned on there." else "" } ?: "") }, { friendlyError(it.message, link.computer.name) }))
+            val r = withContext(Dispatchers.IO) { link.ask(SleepChoice.request(context, link.computer.fp, every, forMinutes)) }
+            if (r.isSuccess) SleepChoice.slept(context, link.computer.fp, every)
+            toast(r.fold({ "${link.computer.name} is going to sleep. " + SleepChoice.summary(every, forMinutes) }, { friendlyError(it.message, link.computer.name) }))
         }
-    }, { confirmSleep = false })
+    }
     if (showNew) NewSessionDialog(link, info?.cwd, onDismiss = { showNew = false }) { id -> showNew = false; current = id }
     renaming?.let { s ->
         InputDialog("Rename session", "Name", s.name, "Rename", { renaming = null }) { name ->
@@ -446,6 +462,22 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         }
     }
     @Suppress("UNUSED_EXPRESSION") refresh
+}
+
+/** Over a terminal that is also open on the computer: whose window this is, and the two ways to look at it. */
+@Composable
+private fun MirrorBar(t: RemoteTerminal, view: () -> TerminalView?) {
+    val s = t.shown ?: return
+    if (s.yours && !t.fit) return
+    val p = wonderPalette()
+    var whole by remember(t) { mutableStateOf(true) }
+    Row(Modifier.fillMaxWidth().background(p.panel).padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (t.fit) "This phone's size, ${s.cols} × ${s.rows}" else "${if (s.fromComputer) "PC" else "Other phone"} ${s.cols} × ${s.rows}",
+            Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (!t.fit) Chip("Whole window", whole, { view()?.toggleWholeWindow(); whole = view()?.isWholeWindow ?: true })
+        Spacer(Modifier.width(6.dp))
+        Chip("Fit to phone", t.fit, { t.fitPhone(!t.fit); whole = true })
+    }
 }
 
 @Composable

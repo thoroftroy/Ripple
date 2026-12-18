@@ -211,6 +211,10 @@ fn arm_wake_on_lan() -> Vec<String> {
             continue;
         }
         let wireless = p.join("wireless").exists() || name.starts_with("wl");
+        // A wired card with no cable in can't receive a wake-up: arming it only adds a confusing note.
+        if !wireless && read(&p.join("carrier").to_string_lossy()).trim() != "1" {
+            continue;
+        }
         let profile = con.lines().find_map(|l| { let f: Vec<&str> = l.split(':').collect(); (f.len() >= 2 && f[1] == name).then(|| f[0].to_string()) });
         let mut armed = false;
         if let Some(pr) = &profile {
@@ -273,7 +277,7 @@ pub fn send_magic(macs: &[String]) -> Value {
 }
 
 /// Runs a power action after a short delay, so the reply reaches the phone first.
-pub fn power(action: &str) -> Value {
+pub fn power(d: &std::sync::Arc<super::Daemon>, action: &str, req: &Value) -> Value {
     let (prog, args): (&str, Vec<&str>) = match action {
         "sleep" | "suspend" => ("systemctl", vec!["suspend"]),
         "lock" => ("loginctl", vec!["lock-session"]),
@@ -286,7 +290,22 @@ pub fn power(action: &str) -> Value {
         "eco_off" => return eco_off(),
         _ => return json!({"error": "Unknown power action"}),
     };
-    let notes = if matches!(action, "sleep" | "suspend" | "poweroff" | "shutdown") { arm_wake_on_lan() } else { vec![] };
+    let mut notes = if matches!(action, "sleep" | "suspend" | "poweroff" | "shutdown") { arm_wake_on_lan() } else { vec![] };
+    if matches!(action, "sleep" | "suspend") {
+        // The phone's choice of check-ins becomes the default for sleeps it doesn't choose for (Monitor, `ripple sleep`).
+        if let Some(m) = req["checkin_minutes"].as_u64() {
+            d.cfg.write().unwrap().checkin_minutes = m.min(24 * 60);
+            let _ = d.save_config();
+        }
+        let plan = super::nap::plan_from(d, req);
+        return match super::nap::start(d.clone(), plan) {
+            Ok(()) => {
+                notes.push(format!("It {}", plan.describe()));
+                json!({"ok": true, "notes": notes, "checkin_secs": plan.checkin, "wake_after_secs": plan.wake_after})
+            }
+            Err(e) => json!({"error": e}),
+        };
+    }
     let prog = prog.to_string();
     let args: Vec<String> = args.into_iter().map(String::from).collect();
     std::thread::spawn(move || {

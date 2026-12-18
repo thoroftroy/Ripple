@@ -20,6 +20,8 @@ object Native {
     @JvmStatic external fun connect(info: String, cb: StatusCallback?): Long
     /** Makes every [connect] that is still trying fail now (the phone switched networks). */
     @JvmStatic external fun giveUp()
+    /** Leaves a wake message on the computer's doorbell relay; "" when sent, otherwise why not. */
+    @JvmStatic external fun wake(info: String): String
     @JvmStatic external fun connInfo(h: Long): String
     @JvmStatic external fun isAlive(h: Long): Boolean
     @JvmStatic external fun request(h: Long, json: String): String

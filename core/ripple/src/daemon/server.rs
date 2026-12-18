@@ -1,6 +1,7 @@
 //! Request handling for every stream, local (Unix socket) or remote (QUIC).
 
 use super::Daemon;
+use super::session::Out;
 use crate::proto::{self, Frame};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -96,7 +97,7 @@ where
     let reply: Value = match op.as_str() {
         "hello" | "info" => json!({"computer": d.info(), "sessions": d.list_sessions(), "doorbell": doorbell_status(&d)}),
         "stats" => super::stats::stats().await,
-        "power" => super::stats::power(req["action"].as_str().unwrap_or("")),
+        "power" => super::stats::power(&d, req["action"].as_str().unwrap_or(""), &req),
         // Wake another computer on this network for a phone that is not on it.
         "wake_others" => super::stats::send_magic(&req["macs"].as_array().map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default()),
         "clip_set" => {
@@ -173,7 +174,9 @@ where
             }
             None => err("That session has ended"),
         },
-        "attach" => return attach(d, req, r, w).await,
+        "attach" => return attach(d, peer.local, req, r, w).await,
+        "update" => return super::handover::update(d, req, w).await,
+        "wm" => super::wm::handle(&d, &req).await,
         "screen" => return super::screen::serve(d, req, r, w).await,
         "watch" => return watch(d, peer, r, w).await,
         "pair" => pair(&d, &peer, &req).await,
@@ -293,6 +296,9 @@ fn set_config(d: &Arc<Daemon>, req: &Value) -> Value {
         if let Some(v) = req["port"].as_u64() {
             c.port = v as u16;
         }
+        if let Some(v) = req["checkin_minutes"].as_u64() {
+            c.checkin_minutes = v.min(120);
+        }
     }
     let _ = d.save_config();
     super::reach::restart_doorbell(d.clone());
@@ -383,7 +389,13 @@ where
     Ok(())
 }
 
-async fn attach<R, W>(d: Arc<Daemon>, req: Value, mut r: R, mut w: W) -> Result<()>
+/// Size news for a client that can show a terminal of any size.
+fn size_json(sess: &super::session::Session, me: u64, size: (u16, u16)) -> Value {
+    let (who, local) = sess.wanted_size().map(|w| (w.0, w.1)).unwrap_or((me, false));
+    json!({"size": [size.0, size.1], "yours": who == me, "from": if local { "computer" } else { "phone" }})
+}
+
+async fn attach<R, W>(d: Arc<Daemon>, local: bool, req: Value, mut r: R, mut w: W) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -412,20 +424,22 @@ where
             }
         },
     };
-    let mut mine = (cols, rows);
-    // Several clients can watch one terminal (the phone and the desktop window). The terminal follows the size of the one you are using,
-    // the last to attach or type; the others' window changes (a keyboard sliding up, a window being dragged) are noted but don't resize it,
-    // and a burst of changes is settled for a moment before it takes effect. Without this the size flipped between them and programs
-    // like opencode kept redrawing at the wrong size.
+    // Several clients can watch one terminal (phones and windows on the computer), and it has one size (see Session::wanted_size). Clients
+    // that say "mirror" are told that size and every change to it, in order with the output, and show the terminal exactly as it is.
+    // Before, only the output was sent: a client with another size drew lines meant for someone else's width, which is what garbled
+    // full-screen programs like opencode. A burst of size changes (a keyboard sliding up, a window being dragged) is settled first.
+    let mirror = req["mirror"].as_bool().unwrap_or(false);
     static NEXT_CLIENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let me = NEXT_CLIENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !req["keep_size"].as_bool().unwrap_or(false) {
-        sess.set_owner(me);
-        sess.resize(cols, rows);
+    let sized = !req["keep_size"].as_bool().unwrap_or(false);
+    if sized {
+        sess.join(me, local, (cols, rows), req["fit"].as_bool().unwrap_or(false), mirror);
+        sess.apply_size();
     }
     let mut settle: Option<tokio::time::Instant> = None;
-    let (snap, mut out) = sess.subscribe_with_snapshot(history);
+    let (snap, mut shown, mut out) = sess.subscribe_with_snapshot(history);
     proto::write_json(&mut w, &json!({"ok": true, "id": sess.id, "session": sess.summary()})).await?;
+    if mirror { proto::write_json(&mut w, &size_json(&sess, me, shown)).await?; }
     proto::write_data(&mut w, &snap).await?;
     d.sessions_changed();
     let (in_tx, mut input) = mpsc::channel::<Frame>(256);
@@ -447,39 +461,49 @@ where
             tokio::select! {
                 b = out.recv() => match b {
                     Ok(first) => {
-                        // Coalesce bursts into one write.
-                        let mut buf = first.to_vec();
-                        while buf.len() < 256 * 1024 {
-                            match out.try_recv() { Ok(more) => buf.extend_from_slice(&more), Err(_) => break }
+                        // Coalesce bursts into one write, up to a change of size.
+                        let mut buf: Vec<u8> = vec![];
+                        let mut next = Some(first);
+                        let mut size = None;
+                        while let Some(item) = next.take() {
+                            match item {
+                                Out::Data(b) => buf.extend_from_slice(&b),
+                                Out::Size(c, r) => { size = Some((c, r)); break; }
+                            }
+                            if buf.len() < 256 * 1024 { next = out.try_recv().ok(); }
                         }
-                        proto::write_data(&mut w, &buf).await?;
+                        if !buf.is_empty() { proto::write_data(&mut w, &buf).await?; }
+                        if let Some(s) = size { shown = s; if mirror { proto::write_json(&mut w, &size_json(&sess, me, shown)).await?; } }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let snap = sess.snapshot(false);
+                        let (snap, size) = sess.snapshot(false);
+                        if mirror && size != shown { shown = size; proto::write_json(&mut w, &size_json(&sess, me, shown)).await?; }
                         proto::write_data(&mut w, &snap).await?;
                     }
                     Err(_) => break,
                 },
                 _ = async { match settle { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => {
                     settle = None;
-                    if sess.owner() == me && sess.size() != mine { sess.resize(mine.0, mine.1); }
+                    sess.apply_size();
                 }
                 f = input.recv() => match f {
                     Some(Frame::Data(bytes)) => {
-                        // Typing makes this client the one the terminal follows.
-                        if sess.owner() != me { sess.set_owner(me); }
-                        if sess.size() != mine { sess.resize(mine.0, mine.1); }
+                        if sized { sess.used(me); sess.apply_size(); }
                         sess.write(&bytes).await?;
                     }
                     Some(Frame::Json(v)) => {
                         if let Some(sz) = v.get("resize").and_then(|s| s.as_array()) {
                             if sz.len() == 2 {
-                                mine = (sz[0].as_u64().unwrap_or(80) as u16, sz[1].as_u64().unwrap_or(24) as u16);
-                                // Only the client being used changes the terminal's size, and only once its size stops changing.
-                                if sess.owner() == 0 || sess.owner() == me { if sess.owner() == 0 { sess.set_owner(me); } settle = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(140)); }
+                                sess.set_client(me, Some((sz[0].as_u64().unwrap_or(80) as u16, sz[1].as_u64().unwrap_or(24) as u16)), None);
+                                settle = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(140));
                             }
+                        } else if let Some(fit) = v["fit"].as_bool() {
+                            sess.set_client(me, None, Some(fit));
+                            sess.apply_size();
+                            if mirror { proto::write_json(&mut w, &size_json(&sess, me, shown)).await?; }
                         } else if v["redraw"].as_bool() == Some(true) {
-                            let snap = sess.snapshot(v["history"].as_bool().unwrap_or(false));
+                            let (snap, size) = sess.snapshot(v["history"].as_bool().unwrap_or(false));
+                            if mirror && size != shown { shown = size; proto::write_json(&mut w, &size_json(&sess, me, shown)).await?; }
                             proto::write_data(&mut w, &snap).await?;
                         } else if v["detach"].as_bool() == Some(true) {
                             break;
@@ -494,7 +518,9 @@ where
     }
     .await;
     drop(out);
-    if sess.owner() == me { sess.set_owner(0); }   // when the client you were using leaves, the next one can set the size
+    // The ones still looking get their say again (a phone that asked for its own size has gone, the window on the computer closed).
+    sess.leave(me);
+    sess.apply_size();
     d.sessions_changed();
     result
 }

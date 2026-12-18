@@ -110,7 +110,7 @@ class AssistActionReceiver : BroadcastReceiver() {
                     RippleAssist.CONNECT -> { link?.start(); RippleService.start(c) }
                     RippleAssist.DISCONNECT -> { link?.stop(); RippleService.stop(c) }
                     RippleAssist.LOCK -> link?.ask(JSONObject().put("op", "power").put("action", "lock"))
-                    RippleAssist.SLEEP -> link?.ask(JSONObject().put("op", "power").put("action", "sleep"))?.let { r -> if (r.isSuccess) Store.setSleptAt(c, fp, System.currentTimeMillis()) }
+                    RippleAssist.SLEEP -> link?.ask(SleepChoice.request(c, fp))?.let { r -> if (r.isSuccess) SleepChoice.slept(c, fp, SleepChoice.every(c, fp)) }
                     RippleAssist.SESSION -> link?.request(JSONObject().put("op", "new").put("cwd", comp.home.ifBlank { "~" }).put("cols", 80).put("rows", 30))
                 }
             } finally { RippleAssist.refresh(c); pending.finish() }

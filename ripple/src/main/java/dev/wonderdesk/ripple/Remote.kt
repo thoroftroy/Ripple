@@ -3,7 +3,9 @@ package dev.wonderdesk.ripple
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.setValue
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import dev.wonderdesk.ripple.net.Native
@@ -43,6 +45,10 @@ object Ripple {
     val main = Handler(Looper.getMainLooper())
     @Volatile var ready = false
     var fingerprint = ""
+
+    /** Goes up whenever a computer starts or stops being wanted or its name changes, for what lists them (the notification). */
+    val changes = MutableStateFlow(0)
+    fun changed() { synchronized(changes) { changes.value++ } }
 
     fun init(context: Context) {
         if (ready) return
@@ -155,13 +161,13 @@ class Link(var computer: Computer) {
     var events: ((JSONObject) -> Unit)? = null
 
     fun start() {
-        wanted = true
+        if (!wanted) { wanted = true; Ripple.changed() }
         if (job?.isActive == true) return
         job = scope.launch { loop() }
     }
 
     fun stop() {
-        wanted = false
+        wanted = false; Ripple.changed()
         job?.cancel()
         val h = handle
         handle = 0
@@ -253,7 +259,9 @@ class Link(var computer: Computer) {
             val r = JSONObject(Native.request(h, JSONObject().put("op", "info").toString()))
             val fresh = r.optJSONObject("computer")
             if (fresh != null && fresh.optString("fp") == computer.fp) {
+                val renamed = fresh.optString("name") != computer.name
                 computer = Computer(fresh)
+                if (renamed) Ripple.changed()
                 Store.saveComputer(Ripple.app, computer)
             }
             r.optJSONArray("sessions")?.let { sessions.value = parse(it) }
@@ -377,6 +385,18 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
     @Volatile private var attachTries = 0
     private var reader: Thread? = null
     var onState: (() -> Unit)? = null
+
+    /** The terminal's real size on the computer, and whose window it belongs to. Null with an older Ripple there. */
+    data class Shown(val cols: Int, val rows: Int, val yours: Boolean, val fromComputer: Boolean)
+    var shown by androidx.compose.runtime.mutableStateOf<Shown?>(null)
+    /** This phone asked for the terminal to have its size, even while a window on the computer shows it too. */
+    var fit by androidx.compose.runtime.mutableStateOf(false)
+        private set
+    fun fitPhone(on: Boolean) {
+        fit = on
+        val s = stream.get()
+        if (s != 0L) postSend { runCatching { Native.writeJson(s, JSONObject().put("fit", on).toString()) } }
+    }
     /** Keys typed while the connection is coming back; sent as soon as it is. */
     private val pending = java.io.ByteArrayOutputStream()
     /** When the current batch of unsent keys started piling up (0 when empty). */
@@ -427,7 +447,8 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
         if (stream.get() != 0L) return
         reader = Thread({
             val s = try {
-                Native.open(h, JSONObject().put("op", "attach").put("id", sessionId).put("cols", cols).put("rows", rows).put("history", true).toString())
+                Native.open(h, JSONObject().put("op", "attach").put("id", sessionId).put("cols", cols).put("rows", rows).put("history", true)
+                    .put("mirror", true).put("fit", fit).toString())
             } catch (e: RuntimeException) {
                 if (e.message?.contains("ended") == true) {
                     // The computer may still be restoring its sessions after a restart. Only believe "ended" once the session
@@ -464,6 +485,11 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
                     session.feedRemote(f.copyOfRange(1, f.size), f.size - 1)
                 } else {
                     val v = runCatching { JSONObject(String(f, 1, f.size - 1)) }.getOrNull()
+                    v?.optJSONArray("size")?.let { z ->
+                        val yours = v.optBoolean("yours", true)
+                        session.feedRemoteSize(z.getInt(0), z.getInt(1), !yours)
+                        Ripple.main.post { shown = Shown(z.getInt(0), z.getInt(1), yours, v.optString("from") == "computer") }
+                    }
                     if (v?.has("ended") == true) {
                         Ripple.main.post { ended(v.optInt("ended")) }
                         break

@@ -1,19 +1,23 @@
 //! The Ripple daemon that runs on the computer: owns terminal sessions, serves the local desktop
 //! app over a Unix socket and paired phones over QUIC.
 pub mod monitor;
+pub mod nap;
 
 pub mod files;
 pub mod folder;
+pub mod handover;
 pub mod reach;
 pub mod screen;
 pub mod server;
 pub mod session;
 pub mod stats;
+pub mod update;
+pub mod wm;
 
 use crate::doorbell::DoorbellInfo;
 use crate::identity::Identity;
 use crate::net::{self, ComputerInfo};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use session::{Session, Spawn};
@@ -50,6 +54,9 @@ pub struct Config {
     pub clipboard_sync: bool,
     /// Let paired phones see and control this computer's screen (Remote desktop).
     pub remote_desktop: bool,
+    /// While asleep, wake every this many minutes to ask the doorbell relay whether a phone wants the computer awake
+    /// (needs `ripple wake-setup` once). 0 = no check-ins. Each sleep from the phone can choose its own; the last choice is kept here.
+    pub checkin_minutes: u64,
 }
 
 impl Default for Config {
@@ -71,6 +78,7 @@ impl Default for Config {
             restore_sessions: true,
             clipboard_sync: true,
             remote_desktop: true,
+            checkin_minutes: 0,
         }
     }
 }
@@ -229,6 +237,7 @@ impl Daemon {
             home: std::env::var("HOME").unwrap_or_default(),
             shared_dir: cfg.shared_dir.clone(),
             macs: stats::hardware_addresses(),
+            wake_alarm: nap::alarm_ready(),
         }
     }
 
@@ -256,6 +265,34 @@ impl Daemon {
         let name = name.filter(|n| !n.trim().is_empty()).unwrap_or(default_name);
         let env = self.session_env.lock().unwrap().clone();
         let sess = Session::spawn(id, Spawn { name, cwd, command, shell, cols, rows, env }, self.events.clone())?;
+        self.keep(&sess);
+        Ok(sess)
+    }
+
+    pub fn next_id(&self) -> u32 { self.next_id.load(Ordering::SeqCst) }
+
+    /// Carries on with everything the version before this one was running.
+    fn take_over(self: &Arc<Self>, v: &Value) -> Result<()> {
+        // All of them first: if one can't be taken over, nothing has been touched yet that the previous version would miss.
+        let list = v["sessions"].as_array().cloned().unwrap_or_default();
+        self.next_id.fetch_max(v["next_id"].as_u64().unwrap_or(1) as u32, Ordering::SeqCst);
+        *self.session_env.lock().unwrap() = serde_json::from_value(v["env"].clone()).unwrap_or_default();
+        *self.clips.lock().unwrap() = serde_json::from_value(v["clips"].clone()).unwrap_or_default();
+        for s in &list {
+            // A program that ended during the switch is simply gone.
+            match Session::adopt(s, self.events.clone()) {
+                Ok(s) => self.keep(&s),
+                Err(e) => eprintln!("ripple: couldn't carry on with session {}: {e:#}", s["id"]),
+            }
+        }
+        monitor::Monitors::take_over(self, &v["monitors"]);
+        eprintln!("ripple: {} took over {} sessions from {}", crate::VERSION, list.len(), v["from"].as_str().unwrap_or("?"));
+        Ok(())
+    }
+
+    /// Lists a session and takes it off the list when its program exits.
+    fn keep(self: &Arc<Self>, sess: &Arc<Session>) {
+        let id = sess.id;
         self.sessions.lock().unwrap().insert(id, sess.clone());
         // Remove the session when its program exits.
         let me = self.clone();
@@ -278,7 +315,6 @@ impl Daemon {
             me.sessions_changed();
         });
         self.sessions_changed();
-        Ok(sess)
     }
 
     pub fn session(&self, id: u32) -> Option<Arc<Session>> {
@@ -403,9 +439,20 @@ pub async fn run() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
-    let d = Daemon::load()?;
+    // This process may be the continuation of the version before it, after an update.
+    let before = handover::incoming();
+    let d = match (&before, Daemon::load()) {
+        (Some(Err(e)), _) => { handover::go_back(None, e); bail!("{e:#}") }
+        (Some(Ok(v)), Err(e)) => { handover::go_back(Some(v), &e); return Err(e); }
+        (_, d) => d?,
+    };
+    if let Some(Ok(v)) = &before {
+        handover::settled();
+        d.take_over(v)?;
+    } else {
     // Restore first: a phone that connects while sessions are still coming back would be told they had ended.
     d.restore_sessions();
+    }
     server::serve_unix(d.clone(), &sock).await?;
     reach::start(d.clone()).await;
     // Background upkeep: quiet-session notifications.

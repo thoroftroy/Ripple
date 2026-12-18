@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -13,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import dev.wonderdesk.ripple.net.Native
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -145,14 +147,21 @@ fun UsageDialog(computerName: String, u: Usage, onDismiss: () -> Unit) {
 }
 
 /**
- * Wake-on-LAN. A magic packet only travels on the computer's own network, so on the home network the phone sends it directly. Away from home
- * (or on mobile data) the phone asks any other computer of yours that is awake and connected to send it for it.
+ * Waking a computer. Two ways, both tried every time:
+ * - A wake message on the computer's doorbell relay. A computer in check-in sleep (Ripple for Linux 0.1.37+, after `ripple wake-setup`)
+ *   wakes for a moment every few minutes, reads it, and stays awake. Works from any network.
+ * - Wake-on-LAN. A magic packet only travels on the computer's own network, so on the home network the phone sends it directly; away from
+ *   home it asks any other computer of yours that is awake and connected to send it for it. Instant, but only where it reaches.
  */
 object Wake {
     fun send(computer: Computer): String {
         val macs = computer.macs
-        if (macs.isEmpty()) return "Update Ripple on ${computer.name} and connect once, so this phone can learn how to wake it."
-        val direct = sendDirect(computer, macs)
+        val checkin = SleepChoice.current(Ripple.app, computer.fp) * 60L
+        val bell = if (computer.hasDoorbell) runCatching { Native.wake(computer.json.toString()) }.getOrElse { it.message ?: "failed" } else "no doorbell"
+        val belled = bell.isEmpty()
+        if (belled) reconnectAfter(computer, if (checkin > 0) checkin else 120)
+        if (macs.isEmpty() && !belled) return "Update Ripple on ${computer.name} and connect once, so this phone can learn how to wake it."
+        val direct = if (macs.isEmpty()) 0 else sendDirect(computer, macs)
         // Ask other connected computers to send it on their network too: this is what makes waking work away from home.
         var helpers = 0
         Store.computers(Ripple.app).filter { it.fp != computer.fp }.forEach { other ->
@@ -162,12 +171,30 @@ object Wake {
                 if (r.optBoolean("ok")) helpers++
             }
         }
+        if (belled && checkin > 0) {
+            val mins = (checkin + 59) / 60
+            return if (helpers > 0) "Asked ${computer.name} to wake up. It checks in every $mins min while asleep (also asked $helpers other computer${if (helpers > 1) "s" else ""} on its network)."
+            else "Asked ${computer.name} to wake up. It checks in every $mins min while asleep, so it will be back within $mins min${if (direct > 0) " (sooner if you're on its network)" else ""}."
+        }
         return when {
             direct > 0 && helpers > 0 -> "Wake-up sent to ${computer.name}, also from $helpers other computer${if (helpers > 1) "s" else ""}. It can take up to a minute to come back."
             helpers > 0 -> "Asked $helpers other computer${if (helpers > 1) "s" else ""} on its network to wake ${computer.name}. It can take up to a minute."
             direct > 0 -> "Wake-up sent to ${computer.name}. It only works on the computer's own network unless another of your computers is awake and connected to send it. It can take up to a minute."
             else -> "Couldn't send the wake-up. You're not on ${computer.name}'s network, and no other connected computer could send it for you."
         }
+    }
+
+    /** Keeps trying to connect while the computer is due to check in, so it shows up as soon as it is awake. */
+    private fun reconnectAfter(computer: Computer, checkinSecs: Long) {
+        Thread {
+            val until = System.currentTimeMillis() + (checkinSecs + 90) * 1000
+            while (System.currentTimeMillis() < until) {
+                Thread.sleep(20_000)
+                val link = Ripple.link(computer.fp) ?: return@Thread
+                if (link.state.value is LinkState.Connected) return@Thread
+                link.retrySoon()
+            }
+        }.apply { isDaemon = true; name = "ripple-wake-watch" }.start()
     }
 
     private fun sendDirect(computer: Computer, macs: List<String>): Int {
@@ -197,6 +224,78 @@ object Wake {
             }
         }
         return sent
+    }
+}
+
+/**
+ * How a sleep ends, chosen each time on the phone: check in every N minutes (the computer wakes for a few seconds to see whether
+ * Wake was pressed, from any network), and/or wake up for good after a set time. Both 0 = plain sleep. Remembered per computer.
+ */
+object SleepChoice {
+    private fun prefs(c: android.content.Context) = c.getSharedPreferences("ripple", android.content.Context.MODE_PRIVATE)
+    fun every(c: android.content.Context, fp: String) = prefs(c).getInt("sleep_every_$fp", 0)
+    fun forMinutes(c: android.content.Context, fp: String) = prefs(c).getInt("sleep_for_$fp", 0)
+    fun save(c: android.content.Context, fp: String, every: Int, forMinutes: Int) =
+        prefs(c).edit().putInt("sleep_every_$fp", every).putInt("sleep_for_$fp", forMinutes).apply()
+    /** The check-in gap of the sleep the computer is in now (what the last sleep from this phone chose). */
+    fun current(c: android.content.Context, fp: String) = prefs(c).getInt("slept_every_$fp", 0)
+
+    fun request(c: android.content.Context, fp: String, every: Int = every(c, fp), forMinutes: Int = forMinutes(c, fp)): JSONObject =
+        JSONObject().put("op", "power").put("action", "sleep").put("checkin_minutes", every).put("wake_after_minutes", forMinutes)
+
+    /** Call when a sleep request succeeded. */
+    fun slept(c: android.content.Context, fp: String, every: Int) {
+        prefs(c).edit().putInt("slept_every_$fp", every).apply()
+        Store.setSleptAt(c, fp, System.currentTimeMillis())
+    }
+
+    fun label(min: Int): String = when {
+        min <= 0 -> "Never"
+        min % 60 == 0 -> "${min / 60} h"
+        min > 60 -> "${min / 60} h ${min % 60} min"
+        else -> "$min min"
+    }
+
+    fun summary(every: Int, forMinutes: Int): String = when {
+        every > 0 && forMinutes > 0 -> "It wakes for a few seconds every ${label(every)} to see whether you pressed Wake, and wakes up for good after ${label(forMinutes)}."
+        every > 0 -> "It wakes for a few seconds every ${label(every)} to see whether you pressed Wake, so Wake works from any network and takes up to ${label(every)}."
+        forMinutes > 0 -> "It sleeps without waking and wakes up for good after ${label(forMinutes)}. Before then, only its power button or a key wakes it."
+        else -> "It sleeps without waking. Only its power button, a key, or Wake from its own Wi-Fi network wakes it."
+    }
+}
+
+/** Sleep with the choice of check-ins and a wake-up timer. */
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+fun SleepDialog(c: Computer, onDismiss: () -> Unit, onSleep: (every: Int, forMinutes: Int) -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val p = wonderPalette()
+    val canAlarm = c.json.optBoolean("wake_alarm")
+    var every by remember { mutableIntStateOf(if (canAlarm) SleepChoice.every(ctx, c.fp) else 0) }
+    var forMinutes by remember { mutableIntStateOf(if (canAlarm) SleepChoice.forMinutes(ctx, c.fp) else 0) }
+    var custom by remember { mutableStateOf<String?>(null) }
+    @Composable fun choices(presets: List<Int>, value: Int, which: String, set: (Int) -> Unit) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            presets.forEach { m -> Chip(SleepChoice.label(m), value == m, { if (canAlarm || m == 0) set(m) }) }
+            Chip(if (value !in presets) "Custom: ${SleepChoice.label(value)}" else "Custom…", value !in presets, { if (canAlarm) custom = which })
+        }
+    }
+    WonderDialog(onDismissRequest = onDismiss, title = { Text("Sleep ${c.name}?") }, text = {
+        Column(Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Check in while asleep", style = androidx.compose.material3.MaterialTheme.typography.titleSmall, color = p.text)
+            Text("So you can wake it from anywhere. Fewer check-ins mean fewer wake-ups but a longer wait after Wake.", style = androidx.compose.material3.MaterialTheme.typography.bodySmall, color = p.secondaryText)
+            choices(listOf(0, 5, 10, 30, 60, 180), every, "every") { every = it }
+            Text("Wake up by itself after", style = androidx.compose.material3.MaterialTheme.typography.titleSmall, color = p.text)
+            choices(listOf(0, 30, 60, 120, 240, 480), forMinutes, "for") { forMinutes = it }
+            Text(SleepChoice.summary(every, forMinutes), style = androidx.compose.material3.MaterialTheme.typography.bodyMedium, color = p.text)
+            if (!canAlarm) Text("To use check-ins or a timer, run  ripple wake-setup  on ${c.name} once (it asks for the computer's password), then connect again.", style = androidx.compose.material3.MaterialTheme.typography.bodySmall, color = p.secondaryText)
+        }
+    }, confirmButton = { androidx.compose.material3.TextButton(onClick = { SleepChoice.save(ctx, c.fp, every, forMinutes); onSleep(every, forMinutes) }) { Text("Sleep") } },
+        dismissButton = { androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Cancel") } })
+    custom?.let { which ->
+        InputDialog(if (which == "every") "Check in every (minutes)" else "Wake up after (minutes)", "Minutes", "", "Set", { custom = null }) { v ->
+            v.toIntOrNull()?.takeIf { it > 0 }?.let { m -> if (which == "every") every = m.coerceAtMost(24 * 60) else forMinutes = m.coerceAtMost(7 * 24 * 60) }
+        }
     }
 }
 

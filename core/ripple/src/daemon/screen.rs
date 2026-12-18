@@ -7,6 +7,14 @@
 //! The phone writes JSON frames back: {"t": "move", "x", "y"}, {"t": "down"/"up"/"click", "b": 1..7}, {"t": "key", "sym", "mods": []},
 //! {"t": "text", "s"} and {"t": "q", "w", "fps", "quality", "mon"} to change the picture size, rate, JPEG quality and monitor
 //! (an index into the reply's "monitors", or -1 for the whole screen). Each "f" also carries the shown region (x, y, rw, rh).
+//!
+//! A phone that opens it with "tiles": true (and gets "tiles": true back) is sent only the parts that changed: "f" then also has "id" and
+//! "t": [[x, y, w, h, n], ...], JPEGs of n bytes each, one after the other in the data, to draw at x, y in the w × h picture ("all" starts a
+//! new picture). It answers {"t": "ack", "id"} once it has drawn one; at most two are on the way at a time, so a slow connection gets fewer
+//! pictures instead of old ones. While answers are slow the JPEG quality drops, and parts sent that way are sent again sharp when the
+//! screen is still. {"t": "view", "x", "y", "w", "h", "px"} shows only that part of the monitor, px wide (for zooming in); without a
+//! size it goes back to the whole monitor.
+//!
 //! Coordinates are always in full screen pixels. X11 only: capture is GetImage on the root window, input is the XTEST extension.
 
 use anyhow::{Result, anyhow, bail};
@@ -19,6 +27,7 @@ use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::damage::ConnectionExt as _;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 
@@ -27,7 +36,7 @@ use crate::proto;
 
 /// Where the desktop is: the session's DISPLAY and XAUTHORITY as the desktop app reported them, else this process's own,
 /// else systemd's user environment, else the usual :0 with the newest cookie file in /run/user.
-fn display_env(d: &Daemon) -> (String, Option<String>) {
+pub(super) fn display_env(d: &Daemon) -> (String, Option<String>) {
     let saved = d.session_env.lock().unwrap().clone();
     let get = |k: &str| saved.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).or_else(|| std::env::var(k).ok());
     let mut display = get("DISPLAY");
@@ -78,7 +87,7 @@ fn cookie(path: &str, num: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     any
 }
 
-fn connect(d: &Daemon) -> Result<(RustConnection, usize)> {
+pub(super) fn connect(d: &Daemon) -> Result<(RustConnection, usize)> {
     let saved_type = d.session_env.lock().unwrap().iter().find(|(k, _)| k == "XDG_SESSION_TYPE").map(|(_, v)| v.clone());
     if saved_type.or_else(|| std::env::var("XDG_SESSION_TYPE").ok()).as_deref() == Some("wayland") {
         bail!("Remote desktop needs an X11 desktop for now; this computer runs Wayland");
@@ -203,10 +212,16 @@ fn input(c: &RustConnection, root: Window, keys: &mut Keys, m: &Value, shared: &
             if let Some(f) = m["fps"].as_u64() { shared.fps.store(f.clamp(1, 30) as u32, Ordering::Relaxed); }
             if let Some(q) = m["quality"].as_u64() { shared.quality.store(q.clamp(20, 95) as u32, Ordering::Relaxed); }
             if let Some(i) = m["mon"].as_i64() {
+                *shared.view.lock().unwrap() = None;
                 let all = *shared.monitors.last().unwrap_or(&(0, 0, 1, 1));
                 *shared.region.lock().unwrap() = if i >= 0 { shared.monitors.get(i as usize).copied().unwrap_or(all) } else { all };
             }
             shared.force.store(true, Ordering::Relaxed);
+        }
+        "ack" => { let _ = shared.acks.lock().unwrap().send(m["id"].as_u64().unwrap_or(0)); return Ok(()); }
+        "view" => {
+            let n = |k: &str| m[k].as_f64().unwrap_or(0.0) as i32;
+            *shared.view.lock().unwrap() = (n("w") >= 16 && n("h") >= 16).then(|| (n("x"), n("y"), n("w"), n("h"), m["px"].as_u64().unwrap_or(1600).clamp(320, 3840) as u32));
         }
         _ => {}
     }
@@ -215,6 +230,10 @@ fn input(c: &RustConnection, root: Window, keys: &mut Keys, m: &Value, shared: &
 }
 
 struct Shared {
+    tiles: bool,
+    /// The part being looked at when zoomed in (x, y, w, h), and how many pixels wide to send it.
+    view: std::sync::Mutex<Option<(i32, i32, i32, i32, u32)>>,
+    acks: std::sync::Mutex<std::sync::mpsc::Sender<u64>>,
     /// The part of the screen being shown: one monitor, or the whole screen.
     region: std::sync::Mutex<(i16, i16, u16, u16)>,
     monitors: Vec<(i16, i16, u16, u16)>,
@@ -226,81 +245,208 @@ struct Shared {
 }
 
 enum Out {
-    Frame { w: u32, h: u32, cx: i16, cy: i16, region: (i16, i16, u16, u16), jpeg: Vec<u8> },
+    Frame { meta: Value, data: Vec<u8> },
     Cursor(i16, i16),
 }
 
-/// Scales a BGRX screenshot down to `dw` × `dh` RGB, averaging a 2 × 2 sample per pixel (sharp enough for text, cheap).
-fn scale(src: &[u8], sw: usize, sh: usize, stride: usize, dw: usize, dh: usize) -> Vec<u8> {
-    let mut out = vec![0u8; dw * dh * 3];
-    let fx = sw as f32 / dw as f32;
-    let fy = sh as f32 / dh as f32;
-    for y in 0..dh {
-        let y0 = ((y as f32 * fy) as usize).min(sh - 1);
-        let y1 = (((y as f32 + 0.5) * fy) as usize).min(sh - 1);
-        for x in 0..dw {
-            let x0 = ((x as f32 * fx) as usize).min(sw - 1);
-            let x1 = (((x as f32 + 0.5) * fx) as usize).min(sw - 1);
-            let px = |xx: usize, yy: usize| { let i = yy * stride + xx * 4; [src[i + 2] as u32, src[i + 1] as u32, src[i] as u32] };
-            let (a, b, c, e) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
-            let o = (y * dw + x) * 3;
-            for k in 0..3 { out[o + k] = ((a[k] + b[k] + c[k] + e[k] + 2) / 4) as u8; }
+/// Size of the squares the picture is compared in.
+const TILE: usize = 64;
+
+/// A rectangle (x, y, w, h).
+type Rect = (usize, usize, usize, usize);
+
+/// A BGRX screenshot and the size it is sent at.
+struct Shot<'a> { data: &'a [u8], sw: usize, sh: usize, dw: usize, dh: usize }
+
+impl Shot<'_> {
+    /// One rectangle of the scaled picture as RGB. Scaling down averages every pixel that falls into one, so small text stays readable.
+    fn rgb(&self, (x0, y0, w, h): Rect) -> Vec<u8> {
+        let stride = self.sw * 4;
+        let mut out = Vec::with_capacity(w * h * 3);
+        if self.dw == self.sw && self.dh == self.sh {
+            for y in y0..y0 + h {
+                for p in self.data[y * stride + x0 * 4..y * stride + (x0 + w) * 4].chunks_exact(4) { out.extend_from_slice(&[p[2], p[1], p[0]]); }
+            }
+            return out;
         }
+        let cols: Vec<(usize, usize)> = (x0..x0 + w).map(|x| self.span(x, self.dw, self.sw)).collect();
+        for y in y0..y0 + h {
+            let (sy0, sy1) = self.span(y, self.dh, self.sh);
+            for &(sx0, sx1) in &cols {
+                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+                for sy in sy0..sy1 {
+                    for p in self.data[sy * stride + sx0 * 4..sy * stride + sx1 * 4].chunks_exact(4) { b += p[0] as u32; g += p[1] as u32; r += p[2] as u32; }
+                }
+                let n = ((sy1 - sy0) * (sx1 - sx0)) as u32;
+                out.extend_from_slice(&[((r + n / 2) / n) as u8, ((g + n / 2) / n) as u8, ((b + n / 2) / n) as u8]);
+            }
+        }
+        out
     }
-    out
+
+    /// The source pixels that make up one pixel of the scaled picture (rounded outwards a little: neighbours share an edge pixel).
+    fn span(&self, i: usize, d: usize, s: usize) -> (usize, usize) {
+        let a = i * s / d;
+        (a.min(s - 1), (((i + 1) * s).div_ceil(d)).clamp(a + 1, s))
+    }
+
+    /// Which tiles differ from `old`, a screenshot of the same place and size.
+    fn changed(&self, old: &[u8]) -> Vec<bool> {
+        let (cols, rows) = (self.dw.div_ceil(TILE), self.dh.div_ceil(TILE));
+        let mut out = vec![false; cols * rows];
+        let xs: Vec<(usize, usize)> = (0..cols).map(|c| (self.span(c * TILE, self.dw, self.sw).0 * 4, self.span(((c + 1) * TILE).min(self.dw) - 1, self.dw, self.sw).1 * 4)).collect();
+        for r in 0..rows {
+            let (y0, y1) = (self.span(r * TILE, self.dh, self.sh).0, self.span(((r + 1) * TILE).min(self.dh) - 1, self.dh, self.sh).1);
+            for y in y0..y1 {
+                let line = y * self.sw * 4..(y + 1) * self.sw * 4;
+                let (a, b) = (&self.data[line.clone()], &old[line]);
+                if a == b { continue; }
+                for (c, &(x0, x1)) in xs.iter().enumerate() {
+                    if !out[r * cols + c] && a[x0..x1] != b[x0..x1] { out[r * cols + c] = true; }
+                }
+            }
+        }
+        out
+    }
 }
 
-fn fingerprint(b: &[u8]) -> u64 {
-    // Every 61st byte is plenty to notice a change on screen, and costs almost nothing.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for v in b.iter().step_by(61) { h = (h ^ *v as u64).wrapping_mul(0x100_0000_01b3); }
-    h ^ b.len() as u64
+/// Joins marked tiles into few rectangles: neighbours in a row, then the same stretch in the rows below.
+fn join(marks: &[bool], dw: usize, dh: usize) -> Vec<Rect> {
+    let cols = dw.div_ceil(TILE);
+    let mut done: Vec<Rect> = vec![];
+    let mut open: Vec<Rect> = vec![];
+    for (r, row) in marks.chunks(cols).enumerate() {
+        let y = r * TILE;
+        let h = TILE.min(dh - y);
+        let mut now = vec![];
+        let mut c = 0;
+        while c < cols {
+            if !row[c] { c += 1; continue; }
+            let from = c;
+            while c < cols && row[c] { c += 1; }
+            let (x, w) = (from * TILE, (c * TILE).min(dw) - from * TILE);
+            match open.iter().position(|o| o.0 == x && o.2 == w) {
+                Some(i) => { let o = open.swap_remove(i); now.push((x, o.1, w, o.3 + h)); }
+                None => now.push((x, y, w, h)),
+            }
+        }
+        done.append(&mut open);
+        open = now;
+    }
+    done.append(&mut open);
+    done
 }
 
-fn capture_loop(c: Arc<RustConnection>, root: Window, sw: u16, sh: u16, shared: Arc<Shared>, want: std::sync::mpsc::Receiver<()>, tx: tokio::sync::mpsc::Sender<Out>) {
+/// How long the screen has to be still before parts sent in a hurry are sent again sharp.
+const STILL: Duration = Duration::from_millis(350);
+
+fn capture_loop(c: Arc<RustConnection>, root: Window, sw: u16, sh: u16, shared: Arc<Shared>, acks: std::sync::mpsc::Receiver<u64>, tx: tokio::sync::mpsc::Sender<Out>) {
     let depth_ok = c.setup().pixmap_formats.iter().any(|f| f.depth == c.setup().roots[0].root_depth && f.bits_per_pixel == 32);
     if !depth_ok { return; }
-    let mut last = 0u64;
+    // The X server says when something was drawn, so a still screen costs nothing. Without that, every round has to look.
+    let damage = (|| -> Option<u32> {
+        c.damage_query_version(1, 1).ok()?.reply().ok()?;
+        let id = c.generate_id().ok()?;
+        c.damage_create(id, root, x11rb::protocol::damage::ReportLevel::NON_EMPTY).ok()?.check().ok()?;
+        Some(id)
+    })();
+    let mut old: Vec<u8> = vec![];
+    let mut old_key = (0i32, 0i32, 0usize, 0usize, 0usize);
+    let mut soft: Vec<bool> = vec![];
+    let mut coarse = false;
     let mut last_cursor = (-1i16, -1i16);
-    let mut ready = true;
+    let mut on_way: std::collections::VecDeque<(u64, Instant)> = Default::default();
+    let mut id = 0u64;
+    let mut quality = shared.quality.load(Ordering::Relaxed) as f32;
+    let mut slow = 0f32; // how long answers take lately, in ms
+    let mut still_since = Instant::now();
     while !shared.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         let period = Duration::from_millis(1000 / shared.fps.load(Ordering::Relaxed).max(1) as u64);
-        if !ready {
-            match want.recv_timeout(Duration::from_millis(500)) {
-                Ok(()) => ready = true,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        let best = shared.quality.load(Ordering::Relaxed) as f32;
+        let mut take = |a: u64, on_way: &mut std::collections::VecDeque<(u64, Instant)>| {
+            while let Some(&(i, at)) = on_way.front() {
+                if i > a { break; }
+                on_way.pop_front();
+                let ms = at.elapsed().as_millis() as f32;
+                slow = if slow == 0.0 { ms } else { slow * 0.6 + ms * 0.4 };
+                quality = if slow > 260.0 { (quality - 10.0).max(38.0) } else if slow < 140.0 { (quality + 4.0).min(best) } else { quality.min(best) };
+            }
+        };
+        while let Ok(a) = acks.try_recv() { take(a, &mut on_way); }
+        if on_way.len() >= if shared.tiles { 2 } else { 1 } {
+            match acks.recv_timeout(Duration::from_millis(500)) {
+                Ok(a) => take(a, &mut on_way),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => return,
             }
+            continue;
         }
         let cursor = c.query_pointer(root).ok().and_then(|r| r.reply().ok()).map(|p| (p.root_x, p.root_y)).unwrap_or(last_cursor);
-        let (rx, ry, rw, rh) = *shared.region.lock().unwrap();
-        let (rw, rh) = (rw.min(sw).max(1), rh.min(sh).max(1));
-        let img = match c.get_image(ImageFormat::Z_PIXMAP, root, rx, ry, rw, rh, !0).map(|r| r.reply()) {
-            Ok(Ok(i)) => i,
-            _ => { std::thread::sleep(Duration::from_millis(500)); continue; }
-        };
-        let fp = fingerprint(&img.data) ^ ((rx as u64) << 48 | (ry as u64) << 32 | (rw as u64) << 16 | rh as u64);
+        let mut drawn = damage.is_none();
+        while let Ok(Some(e)) = c.poll_for_event() { if matches!(e, x11rb::protocol::Event::DamageNotify(_)) { drawn = true; } }
+        let (mx, my, mw, mh) = *shared.region.lock().unwrap();
+        let (mx, my, mw, mh) = (mx.max(0) as i32, my.max(0) as i32, mw.min(sw).max(1) as i32, mh.min(sh).max(1) as i32);
+        let mut px = shared.width.load(Ordering::Relaxed);
+        let (mut rx, mut ry, mut rw, mut rh) = (mx, my, mw, mh);
+        if let Some((x, y, w, h, p)) = *shared.view.lock().unwrap() {
+            rw = w.min(mw); rh = h.min(mh);
+            rx = x.clamp(mx, mx + mw - rw); ry = y.clamp(my, my + mh - rh);
+            px = p;
+        }
+        (rw, rh) = (rw.min(sw as i32 - rx).max(1), rh.min(sh as i32 - ry).max(1));
+        let quiet = on_way.is_empty() && still_since.elapsed() >= STILL;
+        if coarse && quiet { coarse = false; }
+        if coarse { px = (px * 3 / 5).max(320); }
+        let key = (rx, ry, rw as usize, rh as usize, (px as usize).min(rw as usize));
         let force = shared.force.swap(false, Ordering::Relaxed);
-        if fp != last || force {
-            last = fp;
-            let dw = (shared.width.load(Ordering::Relaxed) as usize).min(rw as usize);
-            let dh = ((rh as usize * dw) / rw as usize).max(1);
-            let rgb = scale(&img.data, rw as usize, rh as usize, rw as usize * 4, dw, dh);
-            let mut jpeg = Vec::with_capacity(dw * dh / 4);
-            let q = shared.quality.load(Ordering::Relaxed) as u8;
-            if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, q).encode(&rgb, dw as u32, dh as u32, image::ExtendedColorType::Rgb8).is_ok() {
-                if tx.blocking_send(Out::Frame { w: dw as u32, h: dh as u32, cx: cursor.0, cy: cursor.1, region: (rx, ry, rw, rh), jpeg }).is_err() { return; }
-                ready = false;
+        let sharpen = quiet && soft.iter().any(|s| *s);
+        if drawn || force || sharpen || key != old_key {
+            if let Some(dm) = damage { let _ = c.damage_subtract(dm, x11rb::NONE, x11rb::NONE); }
+            let img = match c.get_image(ImageFormat::Z_PIXMAP, root, rx as i16, ry as i16, rw as u16, rh as u16, !0).map(|r| r.reply()) {
+                Ok(Ok(i)) => i,
+                _ => { shared.force.store(true, Ordering::Relaxed); std::thread::sleep(Duration::from_millis(500)); continue; }
+            };
+            let (dw, dh) = (key.4, ((rh as usize * key.4) / rw as usize).max(1));
+            let shot = Shot { data: &img.data, sw: rw as usize, sh: rh as usize, dw, dh };
+            let all = force || key != old_key || old.len() != img.data.len();
+            let tiles = dw.div_ceil(TILE) * dh.div_ceil(TILE);
+            let mut marks = if all { vec![true; tiles] } else { shot.changed(&old) };
+            let moved = marks.iter().filter(|m| **m).count();
+            if soft.len() != tiles || all { soft = vec![false; tiles]; }
+            if moved > 0 { if !force { still_since = Instant::now(); } } else if sharpen { marks = soft.clone(); }
+            let sending = marks.iter().filter(|m| **m).count();
+            if sending > 0 {
+                let q = if !shared.tiles || moved == 0 { best } else { quality };
+                let rects = if shared.tiles { join(&marks, dw, dh) } else { vec![(0, 0, dw, dh)] };
+                let mut data = vec![];
+                let mut list = vec![];
+                for t in rects {
+                    let from = data.len();
+                    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, q as u8).encode(&shot.rgb(t), t.2 as u32, t.3 as u32, image::ExtendedColorType::Rgb8).is_err() { data.truncate(from); continue; }
+                    list.push(json!([t.0, t.1, t.2, t.3, data.len() - from]));
+                }
+                for (s, m) in soft.iter_mut().zip(&marks) { if *m { *s = q + 1.0 < best; } }
+                id += 1;
+                let mut f = json!({"w": dw, "h": dh, "cx": cursor.0, "cy": cursor.1, "n": data.len(), "x": rx, "y": ry, "rw": rw, "rh": rh});
+                if shared.tiles { f["id"] = json!(id); f["all"] = json!(all); f["t"] = json!(list); f["q"] = json!(q as u32); }
+                if tx.blocking_send(Out::Frame { meta: json!({"f": f}), data }).is_err() { return; }
+                on_way.push_back((id, Instant::now()));
                 last_cursor = cursor;
+                // Still too slow at the lowest quality while much is moving (a video, say): fewer pixels until it stops.
+                if shared.tiles && moved * 5 > tiles * 2 && slow > 450.0 && quality <= 40.0 { coarse = true; }
             }
-        } else if cursor != last_cursor {
+            old = img.data;
+            old_key = key;
+        }
+        if cursor != last_cursor {
             last_cursor = cursor;
             if tx.blocking_send(Out::Cursor(cursor.0, cursor.1)).is_err() { return; }
         }
         let spent = started.elapsed();
         if spent < period { std::thread::sleep(period - spent); }
     }
+    if let Some(dm) = damage { let _ = c.damage_destroy(dm); let _ = c.flush(); }
 }
 
 pub async fn serve<R, W>(d: Arc<Daemon>, req: Value, mut r: R, mut w: W) -> Result<()>
@@ -336,7 +482,12 @@ where
     regions.push((0, 0, sw, sh));
     let first = if mons.len() > 1 { regions[start] } else { (0, 0, sw, sh) };
     let monitors_json: Vec<Value> = mons.iter().map(|m| json!({"x": m.0, "y": m.1, "w": m.2, "h": m.3, "name": m.4, "primary": m.5})).collect();
+    let (want_tx, want_rx) = std::sync::mpsc::channel::<u64>();
+    let tiles = req["tiles"].as_bool().unwrap_or(false);
     let shared = Arc::new(Shared {
+        tiles,
+        view: std::sync::Mutex::new(None),
+        acks: std::sync::Mutex::new(want_tx.clone()),
         region: std::sync::Mutex::new(first),
         monitors: regions,
         width: AtomicU32::new(req["w"].as_u64().unwrap_or(1600).clamp(320, 3840) as u32),
@@ -345,10 +496,9 @@ where
         force: AtomicBool::new(true),
         stop: AtomicBool::new(false),
     });
-    proto::write_json(&mut w, &json!({"ok": true, "w": sw, "h": sh, "monitors": monitors_json, "mon": if mons.len() > 1 { start as i64 } else { -1 }})).await?;
+    proto::write_json(&mut w, &json!({"ok": true, "tiles": tiles, "w": sw, "h": sh, "monitors": monitors_json, "mon": if mons.len() > 1 { start as i64 } else { -1 }})).await?;
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Out>(4);
-    let (want_tx, want_rx) = std::sync::mpsc::channel::<()>();
     { let (c, s) = (conn.clone(), shared.clone()); std::thread::spawn(move || capture_loop(c, root, sw, sh, s, want_rx, tx)); }
 
     // Input from the phone runs on its own thread, in order, so a burst of moves never delays a click.
@@ -372,11 +522,11 @@ where
         loop {
             tokio::select! {
                 out = rx.recv() => match out {
-                    Some(Out::Frame { w: fw, h: fh, cx, cy, region, jpeg }) => {
-                        proto::write_json(&mut w, &json!({"f": {"w": fw, "h": fh, "cx": cx, "cy": cy, "n": jpeg.len(),
-                            "x": region.0, "y": region.1, "rw": region.2, "rh": region.3}})).await?;
-                        proto::write_data(&mut w, &jpeg).await?;
-                        let _ = want_tx.send(());
+                    Some(Out::Frame { meta, data }) => {
+                        proto::write_json(&mut w, &meta).await?;
+                        proto::write_data(&mut w, &data).await?;
+                        // Older phones don't answer: written counts as received.
+                        if !tiles { let _ = want_tx.send(u64::MAX); }
                     }
                     Some(Out::Cursor(x, y)) => proto::write_json(&mut w, &json!({"c": [x, y]})).await?,
                     None => { proto::write_json(&mut w, &json!({"error": "The screen can't be read (only 24-bit colour desktops work)"})).await?; break; }
@@ -389,4 +539,35 @@ where
     shared.stop.store(true, Ordering::Relaxed);
     reader.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_tiles_are_sent_and_they_cover_the_change() {
+        let (sw, sh, dw, dh) = (400usize, 300usize, 260usize, 195usize);
+        let a = vec![10u8; sw * sh * 4];
+        let mut b = a.clone();
+        b[(150 * sw + 200) * 4] = 200;
+        let shot = Shot { data: &b, sw, sh, dw, dh };
+        let marks = shot.changed(&a);
+        assert!(marks.iter().any(|m| *m) && marks.iter().filter(|m| **m).count() <= 4);
+        let (px, py) = (200 * dw / sw, 150 * dh / sh);
+        assert!(join(&marks, dw, dh).iter().any(|r| (r.0..r.0 + r.2).contains(&px) && (r.1..r.1 + r.3).contains(&py)));
+        assert!(!shot.changed(&b).iter().any(|m| *m));
+        let all = join(&vec![true; dw.div_ceil(TILE) * dh.div_ceil(TILE)], dw, dh);
+        assert_eq!(all, vec![(0, 0, dw, dh)]);
+        assert_eq!(shot.rgb((0, 0, dw, dh)).len(), dw * dh * 3);
+    }
+
+    #[test]
+    fn joined_rectangles_never_overlap_or_miss() {
+        let (dw, dh) = (64 * 7 - 5, 64 * 5 - 9);
+        let marks: Vec<bool> = (0..35).map(|i| (i * 7919 + 13) % 5 < 2).collect();
+        let mut seen = vec![0; 35];
+        for (x, y, w, h) in join(&marks, dw, dh) { for r in y / TILE..(y + h).div_ceil(TILE) { for c in x / TILE..(x + w).div_ceil(TILE) { seen[r * 7 + c] += 1; } } }
+        assert_eq!(seen, marks.iter().map(|m| *m as i32).collect::<Vec<_>>());
+    }
 }

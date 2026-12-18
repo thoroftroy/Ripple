@@ -33,8 +33,14 @@ Usage:
   ripple notify TEXT          send a notification to connected phones
   ripple status               addresses, doorbell and connection details
   ripple config [KEY VALUE]   show or change settings
+  ripple sleep [--every MIN] [--for MIN]
+                              sleep now; --every: wake briefly every MIN minutes to see whether
+                              a phone asked it to wake up; --for: wake up for good after MIN minutes
+  ripple wake-setup           let the computer check in while asleep, so phones can wake it
+                              from any network (asks for your password once)
   ripple daemon               run the background service in the foreground
   ripple update               install the newest Linux release from GitHub
+  ripple reload               move the running service to the installed version; programs keep running
   ripple version
 
 Inside a Ripple session, $RIPPLE_SESSION holds the session id.";
@@ -151,7 +157,24 @@ async fn run(args: Vec<String>) -> Result<i32> {
         }
         "status" => status_cmd().await,
         "config" => config_cmd(rest).await,
+        "wake-setup" => wake_setup(),
+        "sleep" => {
+            let mut r = json!({"op": "power", "action": "sleep"});
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                let key = match a.as_str() { "--every" => "checkin_minutes", "--for" => "wake_after_minutes", o => bail!("unknown option {o}") };
+                let n: u64 = it.next().ok_or_else(|| anyhow!("{a} needs a number of minutes"))?.parse().map_err(|_| anyhow!("{a} needs a number of minutes"))?;
+                r[key] = json!(n);
+            }
+            let r = req(r).await?;
+            for n in r["notes"].as_array().cloned().unwrap_or_default() {
+                println!("{}", n.as_str().unwrap_or(""));
+            }
+            Ok(0)
+        }
         "update" => update_cmd(rest).await,
+        "reload" => reload_cmd().await,
+        "handover-check" => { ripple::daemon::handover::check()?; Ok(0) }
         "version" | "--version" | "-V" => {
             println!("ripple {}", ripple::VERSION);
             Ok(0)
@@ -318,6 +341,30 @@ pub fn term_size() -> (u16, u16) {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::ioctl(std::io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut ws) } == 0;
     if ok && ws.ws_col > 0 { (ws.ws_col, ws.ws_row) } else { (80, 24) }
+}
+
+/// Moves the running service to the installed version. Programs in the terminals keep running.
+async fn reload_cmd() -> Result<i32> {
+    let (mut r, mut w) = connect().await?.into_split();
+    proto::write_json(&mut w, &json!({"op": "update", "reload": true})).await?;
+    let done = loop {
+        let v = proto::check(proto::read_json(&mut r).await?)?;
+        if let Some(s) = v["step"].as_str() { println!("{s}"); continue; }
+        break v;
+    };
+    let to = done["to"].as_str().unwrap_or("?").to_string();
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let Ok(s) = tokio::net::UnixStream::connect(daemon::socket_path()).await else { continue };
+        let (mut r, mut w) = s.into_split();
+        if proto::write_json(&mut w, &json!({"op": "info"})).await.is_err() { continue }
+        let Ok(v) = proto::read_json(&mut r).await else { continue };
+        if v["computer"]["version"] == to.as_str() {
+            println!("Ripple {to} is running, with {} open sessions.", v["sessions"].as_array().map(|a| a.len()).unwrap_or(0));
+            return Ok(0);
+        }
+    }
+    bail!("the service didn't come back as {to}; see: journalctl --user -u ripple")
 }
 
 async fn attach_cmd(mut rest: Vec<String>) -> Result<i32> {
@@ -565,6 +612,14 @@ async fn status_cmd() -> Result<i32> {
             format!("not connected: {}", d["message"].as_str().unwrap_or(""))
         }
     );
+    println!(
+        "Sleep     {}",
+        if c["wake_alarm"].as_bool() == Some(true) {
+            "can sleep on a timer and check in while asleep (choose when you put it to sleep)"
+        } else {
+            "plain sleep only, woken on the home network (run `ripple wake-setup` for timers and check-ins)"
+        }
+    );
     println!("Shared folder  {}", c["shared_dir"].as_str().unwrap_or(""));
     println!("Sessions  {}", r["sessions"].as_array().map(|a| a.len()).unwrap_or(0));
     Ok(0)
@@ -576,7 +631,7 @@ async fn config_cmd(rest: Vec<String>) -> Result<i32> {
         let val = rest[1..].join(" ");
         let v: Value = match key {
             "doorbell_enabled" | "upnp" | "auto_update" | "remote_desktop" | "clipboard_sync" | "follow_phone_look" | "restore_sessions" => json!(matches!(val.as_str(), "on" | "true" | "yes" | "1")),
-            "notify_quiet_secs" | "port" => json!(val.parse::<u64>()?),
+            "notify_quiet_secs" | "port" | "checkin_minutes" => json!(val.parse::<u64>()?),
             "extra_addresses" => json!(val.split(',').map(|s| s.trim()).collect::<Vec<_>>()),
             _ => json!(val),
         };
@@ -594,12 +649,42 @@ async fn config_cmd(rest: Vec<String>) -> Result<i32> {
     Ok(0)
 }
 
+/// Gives this user permission to set the wake alarm, now and at every boot (a udev rule), so check-in sleep works.
+fn wake_setup() -> Result<i32> {
+    use ripple::daemon::nap;
+    let group = nix::unistd::Group::from_gid(nix::unistd::getgid()).ok().flatten().map(|g| g.name).ok_or_else(|| anyhow!("couldn't look up your group"))?;
+    if !group.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        bail!("unexpected group name {group}");
+    }
+    if !std::path::Path::new(nap::ALARM).exists() {
+        bail!("this computer has no wake alarm ({}), so it can't check in while asleep", nap::ALARM);
+    }
+    let rule_path = "/etc/udev/rules.d/60-ripple-wakealarm.rules";
+    let installed = std::fs::read_to_string(rule_path).is_ok_and(|r| r == nap::udev_rule(&group));
+    if nap::alarm_ready() && installed {
+        println!("Already set up: Ripple can set the wake alarm, so the computer can sleep on a timer or check in while asleep.");
+        return Ok(0);
+    }
+    println!("Ripple needs permission to set the computer's wake alarm (group {group}, file {rule_path}).");
+    println!("sudo will ask for your password.");
+    let script = format!(
+        "printf '%s' \"$1\" > {rule_path} && chgrp {group} {alarm} && chmod g+w {alarm}",
+        alarm = nap::ALARM
+    );
+    let ok = std::process::Command::new("sudo").args(["sh", "-c", &script, "sh", &nap::udev_rule(&group)]).status().map(|s| s.success()).unwrap_or(false);
+    if !ok || !nap::alarm_ready() {
+        bail!("setup didn't finish; nothing else was changed");
+    }
+    println!("Done. When you put this computer to sleep from the phone, you can now choose to have it wake up after a set");
+    println!("time, or check in every few minutes so Wake works from any network.");
+    Ok(0)
+}
+
 async fn update_cmd(rest: Vec<String>) -> Result<i32> {
     let check_only = rest.iter().any(|a| a == "--check");
-    let r = tokio::task::spawn_blocking(move || crate::cli::update::run(check_only)).await??;
+    let r = tokio::task::spawn_blocking(move || ripple::daemon::update::run(check_only)).await??;
     println!("{r}");
     Ok(0)
 }
 
 pub mod remote;
-pub mod update;

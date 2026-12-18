@@ -125,6 +125,56 @@ public final class TerminalSession extends TerminalOutput {
         }
     }
 
+    /** The remote terminal's real size once the computer has told it, else 0: then this phone decides the size, as with older computers. */
+    private int mRemoteColumns, mRemoteRows;
+    /** True while that size belongs to another window (usually the computer's) that this one only looks at. */
+    private volatile boolean mMirroring;
+    private int mAskedColumns, mAskedRows;
+
+    public boolean isMirroring() {
+        return mMirroring;
+    }
+
+    /** The computer says how big its terminal is, so the sizes follow it instead of this phone's window. */
+    public boolean isRemoteSized() {
+        return mRemoteColumns > 0;
+    }
+
+    /**
+     * The remote terminal has this size from here on: output fed before this was drawn for the old one, output fed after it is for the new one.
+     * Waits until the terminal has taken it over, which keeps the two in order. Call from the thread that feeds the output.
+     */
+    public void feedRemoteSize(int columns, int rows, boolean mirroring) {
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        mMainThreadHandler.post(() -> {
+            try {
+                drainRemote();
+                mRemoteColumns = columns;
+                mRemoteRows = rows;
+                mMirroring = mirroring;
+                if (mEmulator != null && (mEmulator.mColumns != columns || mEmulator.mRows != rows))
+                    mEmulator.resize(columns, rows, mCellWidth, mCellHeight);
+                notifyScreenUpdate();
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(5, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private int mCellWidth = 10, mCellHeight = 20;
+
+    private void drainRemote() {
+        if (mEmulator == null) return;
+        final byte[] buffer = new byte[16 * 1024];
+        int n;
+        while ((n = mProcessToTerminalIOQueue.read(buffer, false)) > 0) mEmulator.append(buffer, n);
+    }
+
     /** The remote program ended (or the connection closed for good). */
     public void remoteFinished(int exitCode) {
         mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, exitCode));
@@ -143,7 +193,16 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Inform the attached pty of the new size and reflow or initialize the emulator. */
     public void updateSize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
-        if (mEmulator == null) {
+        mCellWidth = cellWidthPixels;
+        mCellHeight = cellHeightPixels;
+        if (mEmulator != null && mRemoteColumns > 0) {
+            // Only say what would fit here. The computer answers with the size the terminal really gets (see feedRemoteSize).
+            if (columns != mAskedColumns || rows != mAskedRows) {
+                mAskedColumns = columns;
+                mAskedRows = rows;
+                mRemote.resize(columns, rows);
+            }
+        } else if (mEmulator == null) {
             initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
         } else if (mRemote != null) {
             mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
@@ -166,7 +225,9 @@ public final class TerminalSession extends TerminalOutput {
      * @param rows    The number of rows in the terminal window.
      */
     public void initializeEmulator(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
-        mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mClient);
+        mAskedColumns = columns;
+        mAskedRows = rows;
+        mEmulator = new TerminalEmulator(this, mRemoteColumns > 0 ? mRemoteColumns : columns, mRemoteRows > 0 ? mRemoteRows : rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mClient);
         if (mRemote != null) {
             mShellPid = Integer.MAX_VALUE;
             new Thread("RippleRemoteWriter") {
@@ -405,6 +466,11 @@ public final class TerminalSession extends TerminalOutput {
 
         @Override
         public void handleMessage(Message msg) {
+            // Output can arrive before the first layout; it waits in the queue until there is a terminal to show it.
+            if (mEmulator == null && msg.what == MSG_NEW_INPUT) {
+                sendEmptyMessageDelayed(MSG_NEW_INPUT, 30);
+                return;
+            }
             int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
             if (bytesRead > 0) {
                 mEmulator.append(mReceiveBuffer, bytesRead);

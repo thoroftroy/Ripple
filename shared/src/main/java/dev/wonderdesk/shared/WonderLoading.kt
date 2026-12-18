@@ -62,9 +62,9 @@ fun LoadingStatus(
                 Text(step, style = MaterialTheme.typography.bodyMedium, color = p.text, maxLines = 2)
                 val sub = listOfNotNull(
                     if (stepCount > 0) "Step $stepIndex of $stepCount" else null,
-                    detail, eta?.let { "about $it left" },
+                    detail, eta?.let { "about $it left" } ?: if (elapsed >= 4) "${elapsed}s so far" else null,
                 ).joinToString(" · ")
-                if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 1)
+                if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 2)
                 if (progress != null) AquaProgress(progress, Modifier.fillMaxWidth().padding(top = 4.dp))
             }
         }
@@ -89,6 +89,27 @@ fun LoadingPane(step: String, progress: Float? = null, detail: String? = null, s
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         LoadingStatus(step, progress = progress, detail = detail, stepIndex = stepIndex, stepCount = stepCount, startedAt = startedAt)
     }
+}
+
+/**
+ * A wait that blocks the screen: [title] is the job, [detail] the exact thing being worked on now ("Page 3 of 40", a file name),
+ * [progress] 0..1 when it can be measured. Shows how long it has taken and, with progress, how long is left.
+ */
+@Composable
+fun WorkDialog(title: String, detail: String? = null, progress: Float? = null, onCancel: (() -> Unit)? = null) {
+    val p = wonderPalette()
+    val start = remember { System.currentTimeMillis() }
+    var now by remember { mutableLongStateOf(start) }
+    LaunchedEffect(Unit) { while (true) { delay(1000); now = System.currentTimeMillis() } }
+    val elapsed = (now - start) / 1000
+    WonderDialog(onDismissRequest = {}, title = { Text(title) }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            AquaProgress(progress?.coerceIn(0f, 1f), Modifier.fillMaxWidth())
+            if (!detail.isNullOrBlank()) Text(detail, style = MaterialTheme.typography.bodyMedium, color = p.text, maxLines = 3, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            val sub = listOfNotNull(progress?.let { "${(it.coerceIn(0f, 1f) * 100).toInt()}%" }, if (elapsed >= 2) "${elapsed}s so far" else null, etaText(start, now, progress)?.let { "about $it left" }).joinToString(" · ")
+            if (sub.isNotEmpty()) Text(sub, style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+        }
+    }, confirmButton = { if (onCancel != null) androidx.compose.material3.TextButton(onClick = onCancel) { Text("Cancel") } })
 }
 
 /** A time estimate once there's enough progress to trust one; null otherwise. */
