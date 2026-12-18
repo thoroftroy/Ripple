@@ -122,24 +122,6 @@ public final class TerminalView extends View {
         clampPan();
     }
 
-    /** Switches between the whole window and text at its normal size around the cursor. */
-    public void toggleWholeWindow() {
-        if (!isMirroring()) return;
-        mZoomFits = !mZoomFits;
-        mZoom = mZoomFits ? fitZoom() : 1f;
-        settleMirror();
-        if (!mZoomFits) {
-            mPanX = (mEmulator.getCursorCol() + 8) * mRenderer.mFontWidth - getWidth() / 2f;
-            mPanY = (mEmulator.getCursorRow() - mTopRow) * mRenderer.mFontLineSpacing - getHeight() / 2f;
-            clampPan();
-        }
-        invalidate();
-    }
-
-    public boolean isWholeWindow() {
-        return mZoomFits;
-    }
-
     private Handler mTerminalCursorBlinkerHandler;
     private TerminalCursorBlinkerRunnable mTerminalCursorBlinkerRunnable;
     private int mTerminalCursorBlinkerRate;

@@ -75,15 +75,16 @@ struct Client {
     /// A window on this computer (not a phone).
     local: bool,
     size: (u16, u16),
-    /// The phone asked for the terminal to have its own size, even while a window on the computer shows it too.
-    fit: bool,
-    /// Can show a terminal of any size. One that can't (an older phone app) gets its own size while it is being used, as it always did.
-    mirror: bool,
+    /// When it was last used, counting up. 0: only looking on, such as the tab a desktop window opens by itself for a session started on a phone.
     used: u64,
+    /// The phone chose to see the terminal at the computer's size (more text, smaller), so it never decides the size, not even by typing.
+    follow: bool,
 }
 
 pub struct Session {
     clients: Mutex<Vec<Client>>,
+    /// The size of the computer's window, kept for phones that want to see it that way while no window is open.
+    desk: Mutex<(u16, u16)>,
     uses: std::sync::atomic::AtomicU64,
     /// Held while output is read and passed on, so a handover to a new version never loses any of it.
     gate: Mutex<()>,
@@ -98,6 +99,40 @@ pub struct Session {
     tx: broadcast::Sender<Out>,
     pub ended: watch::Sender<Option<i32>>,
     events: broadcast::Sender<Value>,
+}
+
+/// True if this is only what a terminal sends by itself: answers to a program's questions, or news that its window gained or lost focus.
+/// Every attached window answers, also the ones nobody is at, so this says nothing about who is using the terminal.
+pub fn automatic(mut d: &[u8]) -> bool {
+    if d.is_empty() { return false; }
+    while !d.is_empty() {
+        let n = match d {
+            [0x1b, b'[', rest @ ..] => {
+                let Some(end) = rest.iter().position(|b| (0x40..=0x7e).contains(b)) else { return false };
+                let (args, last) = (&rest[..end], rest[end]);
+                let private = matches!(args.first(), Some(b'?' | b'>' | b'='));
+                let known = match last {
+                    b'c' | b'u' => private,
+                    b'n' | b't' => !args.is_empty(),
+                    b'R' => args.contains(&b';'),  // also what Shift+F3 sends, which is harmless here
+                    b'y' => args.ends_with(b"$"),
+                    b'I' | b'O' => args.is_empty(),
+                    _ => false,
+                };
+                if !known { return false; }
+                end + 3
+            }
+            // Text answers (colours, names), up to their end mark.
+            [0x1b, b']' | b'P', rest @ ..] => {
+                let bel = rest.iter().position(|b| *b == 7).map(|p| p + 1);
+                let st = rest.windows(2).position(|w| w == b"\x1b\\").map(|p| p + 2);
+                match (bel, st) { (Some(a), Some(b)) => a.min(b) + 2, (Some(a), None) | (None, Some(a)) => a + 2, _ => return false }
+            }
+            _ => return false,
+        };
+        d = &d[n..];
+    }
+    true
 }
 
 fn nz(v: u16) -> NonZeroU16 {
@@ -227,6 +262,7 @@ impl Session {
         cb.notes.clear();
         let sess = Arc::new(Session {
             clients: Mutex::new(vec![]),
+            desk: Mutex::new((120, 40)),
             uses: std::sync::atomic::AtomicU64::new(1),
             gate: Mutex::new(()),
             id,
@@ -491,20 +527,28 @@ impl Session {
         self.uses.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub fn join(&self, id: u64, local: bool, size: (u16, u16), fit: bool, mirror: bool) {
+    /// Opening a terminal on a phone counts as using it. Windows on the computer also open tabs by themselves (hidden, and 80x24 until they
+    /// are first shown), so those only count when nobody else is here, or when typed in.
+    pub fn join(&self, id: u64, local: bool, size: (u16, u16), fit: bool, follow: bool) {
         let used = self.next_use();
-        self.clients.lock().unwrap().push(Client { id, local, size, fit, mirror, used });
+        let mut clients = self.clients.lock().unwrap();
+        let used = if fit || !local || clients.is_empty() { used } else { 0 };
+        if local { *self.desk.lock().unwrap() = size; }
+        clients.push(Client { id, local, size, used, follow });
     }
 
     pub fn leave(&self, id: u64) {
-        self.clients.lock().unwrap().retain(|c| c.id != id);
+        let mut clients = self.clients.lock().unwrap();
+        if let Some(c) = clients.iter().find(|c| c.id == id && c.local) { *self.desk.lock().unwrap() = c.size; }
+        clients.retain(|c| c.id != id);
     }
 
-    pub fn set_client(&self, id: u64, size: Option<(u16, u16)>, fit: Option<bool>) {
+    pub fn set_client(&self, id: u64, size: Option<(u16, u16)>, fit: Option<bool>, follow: Option<bool>) {
         let used = self.next_use();
         if let Some(c) = self.clients.lock().unwrap().iter_mut().find(|c| c.id == id) {
-            if let Some(s) = size { c.size = s; }
-            if let Some(f) = fit { c.fit = f; c.used = used; }
+            if let Some(s) = size { c.size = s; if c.local { *self.desk.lock().unwrap() = s; } }
+            if let Some(f) = follow { c.follow = f; }
+            if let Some(f) = fit { c.used = if f { used } else { 0 }; }
         }
     }
 
@@ -514,15 +558,15 @@ impl Session {
         if let Some(c) = self.clients.lock().unwrap().iter_mut().find(|c| c.id == id) { c.used = used; }
     }
 
-    /// The size the terminal should have, given who is looking at it. A program draws for one size only, so one has to be picked:
-    /// a phone that asked for its own size, else the window on the computer, else the phone. Within each, whoever was used last.
-    /// A phone looking at a terminal that is open on the computer therefore never changes it; it shows the computer's window instead.
+    /// The size the terminal should have, given who is looking at it. A program draws for one size only, so one has to be picked: that of
+    /// the window or phone used last (opened on the phone, or typed in). The others show it as it is. With only phones that want the
+    /// computer's size, it is the size its window had.
     /// Returns that client's number, whether it is on the computer, and the size.
     pub fn wanted_size(&self) -> Option<(u64, bool, (u16, u16))> {
         let clients = self.clients.lock().unwrap();
-        let last = |f: &dyn Fn(&Client) -> bool| clients.iter().filter(|c| f(c)).max_by_key(|c| c.used).map(|c| (c.id, c.local, c.size));
-        let newest_is_old_app = clients.iter().max_by_key(|c| c.used).filter(|c| !c.local && !c.mirror).map(|c| (c.id, c.local, c.size));
-        last(&|c| c.fit).or(newest_is_old_app).or_else(|| last(&|c| c.local)).or_else(|| last(&|_| true))
+        if clients.is_empty() { return None; }
+        let desk = *self.desk.lock().unwrap();
+        Some(clients.iter().filter(|c| !c.follow).max_by_key(|c| c.used).map(|c| (c.id, c.local, c.size)).unwrap_or((0, true, desk)))
     }
 
     pub fn apply_size(&self) {
@@ -588,5 +632,21 @@ impl Session {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::automatic;
+
+    #[test]
+    fn answers_are_not_typing() {
+        for a in [&b"\x1b[?65;1;9c"[..], b"\x1b[>1;10;0c", b"\x1b[12;1R", b"\x1b[1;1R", b"\x1b[0n", b"\x1b[?0u", b"\x1b[?2026;2$y", b"\x1b[I", b"\x1b[O",
+            b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\", b"\x1b]10;rgb:0/0/0\x07\x1b[?62;22c", b"\x1bP>|VTE(7800)\x1b\\"] {
+            assert!(automatic(a), "{:?}", String::from_utf8_lossy(a));
+        }
+        for t in [&b""[..], b"a", b"\r", b"\x1b", b"\x1b[A", b"\x1bOA", b"\x1b[<0;3;4M", b"\x1b[200~hi\x1b[201~", b"\x1b[?65;1;9cls\r", b"\x1b[97u", b"\x1b]11;rgb", b"\x1b["] {
+            assert!(!automatic(t), "{:?}", String::from_utf8_lossy(t));
+        }
     }
 }

@@ -3,9 +3,7 @@ package dev.wonderdesk.ripple
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.setValue
 import com.termux.terminal.TerminalSession
 import com.termux.terminal.TerminalSessionClient
 import dev.wonderdesk.ripple.net.Native
@@ -378,25 +376,32 @@ private val Watchdog = java.util.concurrent.Executors.newSingleThreadScheduledEx
 /** One session on the computer, shown in a terminal on the phone. */
 class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val client: ProxyClient) {
     private val stream = AtomicLong(0)
-    @Volatile var cols = 80
-    @Volatile var rows = 24
+    @Volatile var cols = lastCols
+    @Volatile var rows = lastRows
     @Volatile var isEnded = false
     @Volatile var connected = false
     @Volatile private var attachTries = 0
     private var reader: Thread? = null
     var onState: (() -> Unit)? = null
 
-    /** The terminal's real size on the computer, and whose window it belongs to. Null with an older Ripple there. */
-    data class Shown(val cols: Int, val rows: Int, val yours: Boolean, val fromComputer: Boolean)
-    var shown by androidx.compose.runtime.mutableStateOf<Shown?>(null)
-    /** This phone asked for the terminal to have its size, even while a window on the computer shows it too. */
-    var fit by androidx.compose.runtime.mutableStateOf(false)
-        private set
-    fun fitPhone(on: Boolean) {
-        fit = on
-        val s = stream.get()
-        if (s != 0L) postSend { runCatching { Native.writeJson(s, JSONObject().put("fit", on).toString()) } }
+    // Nothing in this class may be Compose state: terminals are made while a screen is being composed and used at once from other
+    // threads, which may not read such state yet. In 0.11.0 that killed the thread below, and new tabs stayed empty.
+
+    companion object {
+        /** The size the last terminal had on this phone, so a new one starts with the right size instead of changing it at once. */
+        @Volatile var lastCols = 80
+        @Volatile var lastRows = 30
     }
+
+    /** Show the terminal at the computer's size (more text, smaller) instead of fitting this phone. */
+    val pcSize = MutableStateFlow(false)
+    /** [pcSize] in words the computer knows: "fit" is all that Ripple 0.1.38 there understands. */
+    private fun JSONObject.sizeChoice(): JSONObject { val pc = pcSize.value; return put("fit", !pc).put("follow", pc) }
+    private fun sendChoice() { val s = stream.get(); if (s != 0L) postSend { runCatching { Native.writeJson(s, JSONObject().sizeChoice().toString()) } } }
+    fun usePcSize(on: Boolean) { pcSize.value = on; sendChoice() }
+
+    /** Someone typed at the computer, so the terminal has that window's size for now. Touching it here makes it fit this phone again. */
+    fun takeBack() { if (!pcSize.value && session.isMirroring) sendChoice() }
     /** Keys typed while the connection is coming back; sent as soon as it is. */
     private val pending = java.io.ByteArrayOutputStream()
     /** When the current batch of unsent keys started piling up (0 when empty). */
@@ -430,11 +435,14 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
         }
         override fun resize(columns: Int, rows: Int) {
             cols = columns; this@RemoteTerminal.rows = rows
+            lastCols = columns; lastRows = rows
             val s = stream.get()
-            if (s != 0L) postSend { runCatching { Native.writeJson(s, JSONObject().put("resize", JSONArray().put(columns).put(rows)).toString()) } }
+            if (s != 0L) sendSize(s)
         }
         override fun close() { detachStream() }
     }, Store.scrollback(Ripple.app), client)
+
+    private fun sendSize(s: Long) = postSend { runCatching { Native.writeJson(s, JSONObject().put("resize", JSONArray().put(cols).put(rows)).toString()) } }
 
     /** The connection the current stream belongs to. */
     @Volatile private var streamHandle = 0L
@@ -446,20 +454,29 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
         if (stream.get() != 0L && streamHandle != h) detachStream()
         if (stream.get() != 0L) return
         reader = Thread({
+            val c0 = cols; val r0 = rows
             val s = try {
-                Native.open(h, JSONObject().put("op", "attach").put("id", sessionId).put("cols", cols).put("rows", rows).put("history", true)
-                    .put("mirror", true).put("fit", fit).toString())
-            } catch (e: RuntimeException) {
+                // Unless the computer's size was chosen, the terminal takes this phone's size while it is looked at here. Windows on the
+                // computer get theirs back when someone types there or this phone leaves.
+                Native.open(h, JSONObject().put("op", "attach").put("id", sessionId).put("cols", c0).put("rows", r0).put("history", true)
+                    .put("mirror", true).sizeChoice().toString())
+            } catch (e: Exception) {
                 if (e.message?.contains("ended") == true) {
                     // The computer may still be restoring its sessions after a restart. Only believe "ended" once the session
                     // is also gone from the computer's live list; otherwise try again shortly.
                     if (link.isRunning(sessionId) && attachTries++ < 8) Ripple.main.postDelayed({ if (!isEnded && link.handle == h && Ripple.onScreen) attach(h) }, 1_500)
                     else Ripple.main.post { ended(0) }
+                } else {
+                    // Whatever went wrong, never leave an empty terminal behind: try again for as long as this connection is the one in use.
+                    android.util.Log.w("Ripple", "couldn't open session $sessionId, trying again", e)
+                    Ripple.main.postDelayed({ if (!isEnded && link.handle == h && Ripple.onScreen) attach(h) }, 1_000)
                 }
                 return@Thread
             }
             stream.set(s); streamHandle = h
             attachTries = 0
+            // The screen was laid out while this was connecting: that size had nowhere to go until now.
+            if (cols != c0 || rows != r0) sendSize(s)
             // Ripple left the screen while this was connecting: let it go again straight away.
             if (!Ripple.onScreen) { detachStream(); return@Thread }
             connected = true
@@ -486,9 +503,7 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
                 } else {
                     val v = runCatching { JSONObject(String(f, 1, f.size - 1)) }.getOrNull()
                     v?.optJSONArray("size")?.let { z ->
-                        val yours = v.optBoolean("yours", true)
-                        session.feedRemoteSize(z.getInt(0), z.getInt(1), !yours)
-                        Ripple.main.post { shown = Shown(z.getInt(0), z.getInt(1), yours, v.optString("from") == "computer") }
+                        session.feedRemoteSize(z.getInt(0), z.getInt(1), !v.optBoolean("yours", true))
                     }
                     if (v?.has("ended") == true) {
                         Ripple.main.post { ended(v.optInt("ended")) }

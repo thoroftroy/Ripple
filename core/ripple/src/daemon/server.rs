@@ -433,7 +433,7 @@ where
     let me = NEXT_CLIENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sized = !req["keep_size"].as_bool().unwrap_or(false);
     if sized {
-        sess.join(me, local, (cols, rows), req["fit"].as_bool().unwrap_or(false), mirror);
+        sess.join(me, local, (cols, rows), req["fit"].as_bool().unwrap_or(false), req["follow"].as_bool().unwrap_or(false));
         sess.apply_size();
     }
     let mut settle: Option<tokio::time::Instant> = None;
@@ -488,17 +488,17 @@ where
                 }
                 f = input.recv() => match f {
                     Some(Frame::Data(bytes)) => {
-                        if sized { sess.used(me); sess.apply_size(); }
+                        if sized && !super::session::automatic(&bytes) { sess.used(me); sess.apply_size(); }
                         sess.write(&bytes).await?;
                     }
                     Some(Frame::Json(v)) => {
                         if let Some(sz) = v.get("resize").and_then(|s| s.as_array()) {
                             if sz.len() == 2 {
-                                sess.set_client(me, Some((sz[0].as_u64().unwrap_or(80) as u16, sz[1].as_u64().unwrap_or(24) as u16)), None);
+                                sess.set_client(me, Some((sz[0].as_u64().unwrap_or(80) as u16, sz[1].as_u64().unwrap_or(24) as u16)), None, None);
                                 settle = Some(tokio::time::Instant::now() + std::time::Duration::from_millis(140));
                             }
                         } else if let Some(fit) = v["fit"].as_bool() {
-                            sess.set_client(me, None, Some(fit));
+                            sess.set_client(me, None, Some(fit), v["follow"].as_bool());
                             sess.apply_size();
                             if mirror { proto::write_json(&mut w, &size_json(&sess, me, shown)).await?; }
                         } else if v["redraw"].as_bool() == Some(true) {

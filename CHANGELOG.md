@@ -1,5 +1,15 @@
 # Ripple changelog
 
+## v0.11.1
+
+For the computer: Ripple for Linux 0.1.39. The phone app fixes the first three by itself, also with 0.1.38 on the computer.
+
+- **Fixed: new tabs stayed empty.** In 0.11.0 a session started from the phone often never connected: the tab was blank and typing did nothing. If opening a session ever fails now, Ripple tries again instead of leaving it blank
+- **Fixed: text in the wrong place in new tabs.** The computer's window opens a hidden tab for a session started on the phone, and the terminal took that tab's small size instead of the phone's
+- **Terminals fit the phone by themselves.** The bar above the terminal is gone. A small **Phone / PC** switch at the end of the tabs takes its place: Phone fits the text to the screen, PC shows the computer's whole window with more, smaller text (pinch to zoom in, drag to move around). Each tab remembers its choice
+- On Phone, the terminal takes the size of whichever you used last. Typing on the computer gives it that window's size; a tap on the phone makes it fit the phone again. On PC, the phone never changes the size, also while typing (needs 0.1.39)
+- Fixed: a size change while a session was still connecting was lost
+
 ## v0.11.0
 
 For the computer: Ripple for Linux 0.1.38.

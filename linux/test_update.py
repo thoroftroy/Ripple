@@ -52,7 +52,7 @@ class UpdateButtonTest(unittest.TestCase):
         ok = SimpleNamespace(returncode=0, stderr="", stdout="")
         calls, reloads, _, _ = self.run_case(True, [ok, ok])
         self.assertEqual(calls[0].args[0][1], "update")
-        self.assertEqual(calls[1].args[0], ["systemctl", "--user", "restart", "ripple.service"])
+        self.assertEqual(calls[1].args[0], [terminal.RIPPLE, "reload"])
         self.assertEqual(reloads, 1)
 
     def test_failed_restart_does_not_reload_window(self):

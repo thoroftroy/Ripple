@@ -802,6 +802,10 @@ class Window(Gtk.ApplicationWindow):
                 self.nb.set_current_page(self.nb.page_num(next(t for t in self.tabs if t.sid == sid).scroll))
             return
         t = Tab(self, sid, name)
+        cur = self.current_tab()
+        if cur and not focus:
+            # Not shown yet, so it has no real size: give it the one it will get, not the 80x24 a new terminal starts with.
+            t.term.set_size(max(cur.term.get_column_count(), 20), max(cur.term.get_row_count(), 5))
         self.tabs.append(t)
         i = self.nb.append_page(t.scroll, t.tab_widget)
         self.nb.set_tab_reorderable(t.scroll, True)

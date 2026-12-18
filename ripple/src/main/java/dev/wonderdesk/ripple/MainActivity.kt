@@ -23,6 +23,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.foundation.clickable
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -298,6 +299,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         },
         menu = listOfNotNull(
             info?.let { WonderMenuItem("Rename session", WonderIcons.Edit) { renaming = it } },
+            // The switch is in the tab row; without that row it is here.
+            if (!showTabs && terminal != null) WonderMenuItem(if (terminal.pcSize.collectAsState().value) "Fit the terminal to this phone" else "Show the terminal at the computer's size", WonderIcons.Code) { terminal.usePcSize(!terminal.pcSize.value) } else null,
             info?.let { WonderMenuItem("End session", WonderIcons.Close, danger = true) { link.dismiss(it.id) } },
             if (connected) WonderMenuItem("Computer usage", WonderIcons.Speed) { if (usage != null) showStats = true else toast(if (usageState.old) friendlyError("unknown request", link.computer.name) else "Reading the computer…") } else null,
             if (connected && Store.clipSync(context)) WonderMenuItem("Clipboard history", WonderIcons.ContentPaste) { clips = true } else null,
@@ -367,7 +370,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             ComputerUpdate.runs[fp]?.let { r -> if (r.phase == ComputerUpdate.Phase.RUNNING && !updating) Banner { LoadingStatus(r.steps.lastOrNull()?.text ?: "Updating Ripple on ${link.computer.name}", compact = true) } }
             // Session tabs.
             if (showTabs) {
-                Row(Modifier.fillMaxWidth().scrollRow().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).scrollRow().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Chip("Monitor", showMonitor, { showMonitor = true }, WonderIcons.Speed)
                     Spacer(Modifier.width(4.dp))
                     sessions.forEach { s ->
@@ -386,16 +390,15 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                     Spacer(Modifier.width(4.dp))
                     SessionTabAdd { showNew = true }
                 }
+                if (terminal != null && !showMonitor) SizeSwitch(terminal)
+                }
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (showMonitor) {
                     RippleMonitorPane(link, sessions, connected, usage) { showStats = true }
                 } else if (terminal != null) {
-                    Column(Modifier.fillMaxSize()) {
-                        key(terminal) {
-                            MirrorBar(terminal) { termView }
-                            TerminalPane(terminal.session, Modifier.weight(1f).fillMaxWidth(), mods, onViewReady = { termView = it })
-                        }
+                    key(terminal) {
+                        TerminalPane(terminal.session, Modifier.fillMaxSize(), mods, onViewReady = { termView = it }, onTap = { terminal.takeBack() })
                     }
                     if (!terminal.connected && !terminal.isEnded && state !is LinkState.Connected) {
                         Text(
@@ -464,19 +467,21 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     @Suppress("UNUSED_EXPRESSION") refresh
 }
 
-/** Over a terminal that is also open on the computer: whose window this is, and the two ways to look at it. */
+/** Small switch at the end of the tabs: text that fits this phone, or the whole width of the computer's window (smaller, pinch to zoom). */
 @Composable
-private fun MirrorBar(t: RemoteTerminal, view: () -> TerminalView?) {
-    val s = t.shown ?: return
-    if (s.yours && !t.fit) return
+private fun SizeSwitch(t: RemoteTerminal) {
     val p = wonderPalette()
-    var whole by remember(t) { mutableStateOf(true) }
-    Row(Modifier.fillMaxWidth().background(p.panel).padding(horizontal = 10.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (t.fit) "This phone's size, ${s.cols} × ${s.rows}" else "${if (s.fromComputer) "PC" else "Other phone"} ${s.cols} × ${s.rows}",
-            Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (!t.fit) Chip("Whole window", whole, { view()?.toggleWholeWindow(); whole = view()?.isWholeWindow ?: true })
-        Spacer(Modifier.width(6.dp))
-        Chip("Fit to phone", t.fit, { t.fitPhone(!t.fit); whole = true })
+    val pc by t.pcSize.collectAsState()
+    val shape = RoundedCornerShape(if (LocalLook.current == WonderLook.BLISS) 3.dp else 9.dp)
+    @Composable
+    fun Half(label: String, what: String, on: Boolean, pick: () -> Unit) {
+        Box(Modifier.background(if (on) p.accent else Color.Transparent).clickable(onClickLabel = what, onClick = pick).padding(horizontal = 8.dp, vertical = 8.dp)) {
+            Text(label, color = if (on) Color.White else p.text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        }
+    }
+    Row(Modifier.padding(end = 6.dp).clip(shape).background(p.panel).border(1.dp, p.fieldBorder, shape)) {
+        Half("Phone", "Fit the text to this phone", !pc) { t.usePcSize(false) }
+        Half("PC", "Show the computer's whole window, smaller", pc) { t.usePcSize(true) }
     }
 }
 
@@ -537,7 +542,7 @@ fun NewSessionDialog(link: Link, currentCwd: String?, onDismiss: () -> Unit, onS
         scope.launch {
             val r = withContext(Dispatchers.IO) {
                 runCatching {
-                    link.request(JSONObject().put("op", "new").put("cwd", dir).put("command", cmd.ifBlank { null }).put("name", label.ifBlank { null }).put("cols", 80).put("rows", 30))
+                    link.request(JSONObject().put("op", "new").put("cwd", dir).put("command", cmd.ifBlank { null }).put("name", label.ifBlank { null }).put("cols", RemoteTerminal.lastCols).put("rows", RemoteTerminal.lastRows))
                 }
             }
             busy = false
