@@ -23,9 +23,9 @@ object PhoneShells {
         val home = File(c.filesDir, "home").apply { mkdirs() }.canonicalFile
         val bin = File(c.filesDir, "bin").apply { mkdirs() }
         val rc = File(home, ".mkshrc")
-        if (!rc.exists() || !rc.readText().contains("ripple-rc-5")) rc.writeText(
+        if (!rc.exists() || !rc.readText().contains("ripple-rc-6")) rc.writeText(
             """
-            # ripple-rc-5: settings for the Android command line. Edit freely; delete to restore defaults.
+            # ripple-rc-6: settings for the Android command line. Edit freely; delete to restore defaults.
             # Android doesn't let apps run programs from their own storage, so wd is a shell function.
             wd() { /system/bin/app_process -Djava.class.path="${'$'}RIPPLE_APK" /system/bin dev.wonderdesk.ripple.shell.Wd "${'$'}@"; }
             e=${'$'}(printf '\033')
@@ -40,7 +40,9 @@ object PhoneShells {
             alias ..='cd ..'
             HISTFILE=${'$'}HOME/.mksh_history
             HISTSIZE=5000
+            set -o emacs
             [ -f ${'$'}HOME/.profile ] && . ${'$'}HOME/.profile
+            printf '%s\n' "Type wd help for the Wonderdesk tools (wd help COMMAND explains one)." "Tab finishes file names and the up arrow brings back earlier commands."
             """.trimIndent() + "\n"
         )
         // Start from the app's own environment (it carries BOOTCLASSPATH and friends, which
@@ -89,7 +91,7 @@ fun PhoneShellScreen(onBack: () -> Unit) {
     WonderApp(
         appName = "Ripple", about = "Ripple",
         title = android.os.Build.MODEL ?: "This phone",
-        subtitle = "Android command line · type wd help",
+        subtitle = "Android command line · wd help lists the tools",
         onBack = onBack,
         actions = { ToolbarButton(WonderIcons.Add, "New shell", { PhoneShells.new(context); current = PhoneShells.sessions.lastIndex }) },
         menu = PhoneShells.sessions.mapIndexed { i, _ -> WonderMenuItem("Shell ${i + 1}" + if (i == current) " (open)" else "") { current = i } },

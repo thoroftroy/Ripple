@@ -9,6 +9,8 @@ For the computer: Ripple for Linux 0.1.39. The phone app fixes the first three b
 - **Terminals fit the phone by themselves.** The bar above the terminal is gone. A small **Phone / PC** switch at the end of the tabs takes its place: Phone fits the text to the screen, PC shows the computer's whole window with more, smaller text (pinch to zoom in, drag to move around). Each tab remembers its choice
 - On Phone, the terminal takes the size of whichever you used last. Typing on the computer gives it that window's size; a tap on the phone makes it fit the phone again. On PC, the phone never changes the size, also while typing (needs 0.1.39)
 - Fixed: a size change while a session was still connecting was lost
+- **Android command line says what it did.** `wd open`, `settings`, `uninstall`, `install`, `open-file`, `share`, `clip`, `notify` and the rest now print a confirmation; an unknown app or command suggests the closest match ("Did you mean memories?"); a missing file says so. `wd help COMMAND` explains one command with an example, and a new shell greets you with how to get help. Command-line editing (arrows, Tab for file names) is switched on explicitly
+- **Text files from a computer open in Scribble where they are.** Opening a note from Ripple Files used to leave a copy on the phone each time; Scribble (0.13.4) now edits the file on the computer itself
 
 ## v0.11.0
 

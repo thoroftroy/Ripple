@@ -118,6 +118,16 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
             val copy = kept?.let { java.io.File(it.local, child(e).removePrefix(it.remote.trimEnd('/') + "/")) }
             if (copy?.isFile == true && NoteLinks.openInScribble(context, copy.path)) return
         }
+        // Any other text file opens in Scribble where it is, on the computer: edits are saved straight back and no copy is left on this phone.
+        if (!share && !choose && e.size < 4L * 1024 * 1024 && e.name.substringAfterLast('.', "").lowercase() in setOf("md", "markdown", "txt", "text", "org", "csv", "log", "json", "xml", "yaml", "yml", "ini", "conf", "srt", "tex", "rst", "adoc") &&
+            context.packageManager.getLaunchIntentForPackage("dev.wonderdesk.scribble") != null) {
+            val doc = android.provider.DocumentsContract.buildDocumentUri("dev.wonderdesk.ripple.files", "$fp|${child(e)}")
+            val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(e.name.substringAfterLast('.', "").lowercase())?.takeIf { it.startsWith("text/") } ?: "text/plain"
+            val intent = Intent(Intent.ACTION_VIEW).setDataAndType(doc, type).setPackage("dev.wonderdesk.scribble")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            intent.clipData = android.content.ClipData.newRawUri(e.name, doc)
+            if (runCatching { context.startActivity(intent) }.isSuccess) return
+        }
         // Videos and music open in Memories or Bliss Player right away and are read as they play, instead of downloading first.
         if (!share) {
             val t = MimeTypeMap.getSingleton().getMimeTypeFromExtension(e.name.substringAfterLast('.', "").lowercase()) ?: ""
