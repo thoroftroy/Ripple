@@ -113,7 +113,8 @@ class LinkProvider : ContentProvider() {
                 // Name and size, so a viewer that asks "what is this file?" gets an answer.
                 val f = fp(uri)
                 val path = absPath(uri.getQueryParameter("path") ?: throw FileNotFoundException("no path"))
-                val st = request(f, JSONObject().put("op", "stat").put("path", path)).optJSONObject("entry")
+                val mine = Outbox.pending(context!!, f, path)
+                val st = if (mine != null) JSONObject().put("size", mine.length()) else request(f, JSONObject().put("op", "stat").put("path", path)).optJSONObject("entry")
                 val c = MatrixCursor(projection ?: arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE))
                 val vals = mapOf<String, Any?>(android.provider.OpenableColumns.DISPLAY_NAME to (uri.getQueryParameter("name")?.takeIf { it.isNotBlank() } ?: path.substringAfterLast('/')), android.provider.OpenableColumns.SIZE to (st?.optLong("size") ?: 0L))
                 c.newRow().let { r -> c.columnNames.forEach { r.add(vals[it]) } }
@@ -132,7 +133,8 @@ class LinkProvider : ContentProvider() {
         val f = fp(uri)
         val path = absPath(uri.getQueryParameter("path") ?: throw FileNotFoundException("no path"))
         val ctx = context!!
-        val h = handle(f)
+        // What was written here and isn't on the computer yet is the newest version there is.
+        if (mode == "r") Outbox.pending(ctx, f, path)?.let { if (uri.getQueryParameter("thumb") == null) return ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) else throw FileNotFoundException("No preview yet") }
         // A small preview made by the computer (a few kilobytes instead of the whole picture): ?thumb=<longest side in pixels>.
         // A computer that hasn't been updated yet doesn't know the request, so this throws and the caller falls back to the full file.
         val thumb = uri.getQueryParameter("thumb")?.toIntOrNull()
@@ -154,6 +156,8 @@ class LinkProvider : ContentProvider() {
             // Big files are read on demand through a seekable file, so a video starts at once and can jump around
             // without the whole file arriving first.
             val size = st.optJSONObject("entry")?.optLong("size") ?: 0L
+            Outbox.reading(f, path, st.optJSONObject("entry")?.optLong("mtime") ?: 0L, size)
+            val h = handle(f)
             if (size > 6L * 1024 * 1024 && android.os.Build.VERSION.SDK_INT >= 26) {
                 val sm = ctx.getSystemService(android.os.storage.StorageManager::class.java)
                 val reader = HandlerThread("ripple-link-read").apply { start() }
@@ -177,27 +181,11 @@ class LinkProvider : ContentProvider() {
             }, "ripple-file-stream").apply { isDaemon = true; start() }
             return readEnd
         }
-        // Writing: collect into a local file, then send it when the app closes it.
-        val dir = File(ctx.cacheDir, "link-write").apply { mkdirs() }
-        val tmp = File(dir, "${System.nanoTime()}-${path.substringAfterLast('/')}")
-        if (mode.contains('r')) runCatching {
-            ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY).use { pfd ->
-                Native.download(h, pfd.fd, path) { }
-            }
-        }
-        else tmp.createNewFile()
-        return ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.parseMode(mode), io) { err ->
-            if (err == null) {
-                Thread {
-                    runCatching {
-                        val uh = handle(f)
-                        ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                            Native.upload(uh, pfd.fd, JSONObject().put("op", "put").put("path", path).put("overwrite", true).toString(), null)
-                        }
-                    }
-                    tmp.delete()
-                }.start()
-            } else tmp.delete()
+        return Outbox.write(ctx, f, path, mode, io) { tmp ->
+            val h = handle(f)
+            // A file that isn't there yet starts empty; any other trouble must not pass for an empty file.
+            if (!request(f, JSONObject().put("op", "stat").put("path", path)).has("entry")) tmp.createNewFile()
+            else ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_TRUNCATE or ParcelFileDescriptor.MODE_WRITE_ONLY).use { Native.download(h, it.fd, path) { } }
         }
     }
 
@@ -210,6 +198,16 @@ class LinkProvider : ContentProvider() {
         if (method.startsWith("note_")) return try { notes(method, extras ?: Bundle()) } catch (e: Exception) { Bundle().apply { putString("error", e.message ?: "Something went wrong") } }
         if (method.startsWith("folder")) return try { folders(method, extras ?: Bundle()) } catch (e: Exception) { Bundle().apply { putString("error", e.message ?: "Something went wrong") } }
         return when (method) {
+            // How a file on a computer is doing, for the app that has it open: is what was written there yet?
+            "file_status" -> Bundle().apply { Outbox.status(context!!, Uri.parse(extras?.getString("uri") ?: return null))?.let { (s, t, n) -> putString("state", s); putString("text", t); putString("computer", n) } }
+            "file_send" -> { Outbox.place(Uri.parse(extras?.getString("uri") ?: return null))?.let { Ripple.link(it.first)?.retrySoon(); Outbox.flush(context!!, it.first) }; Bundle() }
+            // Files and folders by name under a folder. An older computer doesn't know this and says so in "error".
+            "find" -> {
+                val f = extras?.getString("fp") ?: return null
+                val r = try { request(f, JSONObject().put("op", "find").put("path", absPath(extras.getString("path") ?: return null)).put("query", extras.getString("query") ?: "")) }
+                    catch (e: Exception) { return Bundle().apply { putString("error", e.message ?: "Couldn't reach the computer") } }
+                Bundle().apply { r.optString("error").takeIf { it.isNotEmpty() }?.let { putString("error", it) }; putString("entries", r.optJSONArray("entries")?.toString() ?: "[]"); putBoolean("more", r.optBoolean("more")) }
+            }
             "mkdir" -> {
                 val f = extras?.getString("fp") ?: return null
                 val path = absPath(extras.getString("path") ?: return null)
@@ -220,6 +218,7 @@ class LinkProvider : ContentProvider() {
             "rm" -> {
                 val f = extras?.getString("fp") ?: return null
                 val path = absPath(extras.getString("path") ?: return null)
+                Outbox.removed(context!!, f, path)
                 val r = request(f, JSONObject().put("op", "rm").put("path", path))
                 r.optString("error").takeIf { it.isNotEmpty() }?.let { throw FileNotFoundException(it) }
                 Bundle()
@@ -228,6 +227,7 @@ class LinkProvider : ContentProvider() {
                 val f = extras?.getString("fp") ?: return null
                 val path = absPath(extras.getString("path") ?: return null)
                 val to = absPath(extras.getString("to") ?: return null)
+                if (Outbox.pending(context!!, f, path) != null) Outbox.flushAndWait(context!!, f, 30)
                 val r = request(f, JSONObject().put("op", "mv").put("path", path).put("to", to))
                 r.optString("error").takeIf { it.isNotEmpty() }?.let { throw FileNotFoundException(it) }
                 Bundle().apply { putString("path", to) }

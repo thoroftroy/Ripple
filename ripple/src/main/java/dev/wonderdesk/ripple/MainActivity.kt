@@ -212,7 +212,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     val context = LocalContext.current
     val link = remember(fp) { Ripple.link(fp) }
     if (link == null) { LaunchedEffect(Unit) { open(Screen.Home) }; return }
-    LaunchedEffect(fp) { link.start(); Store.setLastComputer(context, fp) }
+    LaunchedEffect(fp) { link.openedAt = System.currentTimeMillis(); link.start(); Store.setLastComputer(context, fp) }
     val state by link.state.collectAsState()
     val rawSessions by link.sessions.collectAsState()
     val dismissed by link.dismissed.collectAsState()
@@ -267,7 +267,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         is LinkState.Connecting -> s.step
         is LinkState.Offline -> when {
             Presence.phoneOffline() -> "Phone offline"
-            Store.sleptAt(context, link.computer.fp) > 0 -> "Asleep"
+            Store.gone(context, link.computer.fp) != null -> Presence.short(link.computer)
             link.lostAt > 0 -> "Connection lost"
             else -> "Not reachable"
         }
@@ -294,7 +294,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         onBack = { open(Screen.Home) },
         actions = {
             ToolbarButton(WonderIcons.Add, "New session", { showNew = true }, enabled = connected)
-            ToolbarButton(WonderIcons.Speed, "Monitor", { showMonitor = !showMonitor }, enabled = connected)
+            // The Monitor tab is in the tab row; without that row it is here.
+            if (!showTabs) ToolbarButton(WonderIcons.Visibility, "Monitor", { showMonitor = !showMonitor }, enabled = connected)
             if (showFiles) ToolbarButton(WonderIcons.Folder, "Files", { open(Screen.Files(fp, info?.cwd ?: "")) })
         },
         menu = listOfNotNull(
@@ -351,7 +352,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                             val why = remember(s) { Presence.explain(link.computer, s.message, link.lostAt) }
                             Text(why.first, style = MaterialTheme.typography.titleSmall)
                             Text(why.second, style = MaterialTheme.typography.bodySmall, color = wonderPalette().secondaryText)
-                            Text(if (left > 0) "Trying again in ${left}s" else "Trying again…", style = MaterialTheme.typography.bodySmall, color = wonderPalette().secondaryText)
+                            if (s.retryAt > 0) Text(if (left > 0) "Trying again in ${left}s" else "Trying again…", style = MaterialTheme.typography.bodySmall, color = wonderPalette().secondaryText)
                         }
                         WButton("Wake", { scope.launch { toast(withContext(Dispatchers.IO) { Wake.send(link.computer) }) } }, kind = ButtonKind.Plain)
                         WButton("Try now", { link.reconnectNow() })
@@ -372,7 +373,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             if (showTabs) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).scrollRow().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Chip("Monitor", showMonitor, { showMonitor = true }, WonderIcons.Speed)
+                    Chip("Monitor", showMonitor, { showMonitor = !showMonitor }, WonderIcons.Visibility)
                     Spacer(Modifier.width(4.dp))
                     sessions.forEach { s ->
                         Box {
@@ -402,7 +403,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                     }
                     if (!terminal.connected && !terminal.isEnded && state !is LinkState.Connected) {
                         Text(
-                            "Reconnecting… keys you type are sent when it's back",
+                            if (Store.gone(context, link.computer.fp).let { it != null && it.why != "restart" }) "Keys you type are sent when it's back" else "Reconnecting… keys you type are sent when it's back",
                             Modifier.align(Alignment.TopCenter).padding(8.dp).clip(RoundedCornerShape(50))
                                 .background(Color(0xE0202326)).padding(horizontal = 14.dp, vertical = 6.dp),
                             color = Color.White, fontSize = 12.sp

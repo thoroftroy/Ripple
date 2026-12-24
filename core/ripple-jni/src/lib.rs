@@ -199,6 +199,18 @@ pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_wake<'l>(mut env: J
     }
 }
 
+/// What the computer last said about itself on the relay since `since` (unix seconds), as JSON: {"t": "bye", "why", "ts"} or {"t": "up", "ts"}.
+/// "" when it said nothing, "?" when the relay can't be asked.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_wonderdesk_ripple_net_Native_news<'l>(mut env: JNIEnv<'l>, _c: JClass<'l>, info: JString<'l>, since: jlong) -> jstring {
+    let Some(info) = jstr(&mut env, &info).and_then(|s| serde_json::from_str::<ComputerInfo>(&s).ok()) else { return out(&mut env, "?") };
+    match ripple::client::news(&info, since.max(0) as u64) {
+        Ok(Some(v)) => out(&mut env, &v.to_string()),
+        Ok(None) => out(&mut env, ""),
+        Err(_) => out(&mut env, "?"),
+    }
+}
+
 static GIVE_UP: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Makes every connect() that is still trying give up now. For when the phone switches networks: an attempt that started on the

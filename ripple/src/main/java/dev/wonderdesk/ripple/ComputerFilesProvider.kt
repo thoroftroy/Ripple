@@ -120,8 +120,10 @@ class ComputerFilesProvider : DocumentsProvider() {
         val ctx = context!!
         val name = path.substringAfterLast('/')
         if (mode == "r") {
+            Outbox.pending(ctx, fp, path)?.let { return ParcelFileDescriptor.open(it, ParcelFileDescriptor.MODE_READ_ONLY) }
             val st = request(fp, JSONObject().put("op", "stat").put("path", path)).optJSONObject("entry") ?: throw FileNotFoundException(path)
             val size = st.optLong("size")
+            Outbox.reading(fp, path, st.optLong("mtime"), size)
             // Read larger files on demand rather than downloading the whole
             // image before a viewer can show its first bytes.
             if (size > 512L * 1024 && android.os.Build.VERSION.SDK_INT >= 26) {
@@ -133,24 +135,7 @@ class ComputerFilesProvider : DocumentsProvider() {
             val f = try { Transfers.downloadToCache(ctx, fp, path) { _, _ -> } } catch (e: Exception) { throw FileNotFoundException(e.message) }
             return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
         }
-        // Writing: collect into a local file, then send it when the app closes it.
-        val dir = File(ctx.cacheDir, "write").apply { mkdirs() }
-        val tmp = File(dir, "${System.nanoTime()}-$name")
-        if (mode.contains('r') || mode.contains('a')) runCatching { Transfers.downloadToCache(ctx, fp, path) { _, _ -> }.copyTo(tmp, overwrite = true) }
-        else tmp.createNewFile()
-        return ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.parseMode(mode), io) { err ->
-            if (err == null) {
-                Thread {
-                    runCatching {
-                        val h = handle(fp)
-                        ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                            Native.upload(h, pfd.fd, JSONObject().put("op", "put").put("path", path).put("overwrite", true).toString(), null)
-                        }
-                    }
-                    tmp.delete()
-                }.start()
-            } else tmp.delete()
-        }
+        return Outbox.write(ctx, fp, path, mode, io) { tmp -> Transfers.downloadToCache(ctx, fp, path) { _, _ -> }.copyTo(tmp, overwrite = true) }
     }
 
     override fun createDocument(parentDocumentId: String, mimeType: String, displayName: String): String {
@@ -172,6 +157,7 @@ class ComputerFilesProvider : DocumentsProvider() {
     override fun deleteDocument(documentId: String) {
         ready()
         val (fp, path) = split(documentId)
+        Outbox.removed(context!!, fp, path)
         request(fp, JSONObject().put("op", "rm").put("path", path))
     }
 
@@ -179,6 +165,7 @@ class ComputerFilesProvider : DocumentsProvider() {
         ready()
         val (fp, path) = split(documentId)
         val to = path.substringBeforeLast('/') + "/" + displayName
+        if (Outbox.pending(context!!, fp, path) != null) Outbox.flushAndWait(context!!, fp, 30)
         request(fp, JSONObject().put("op", "mv").put("path", path).put("to", to))
         return "$fp|$to"
     }

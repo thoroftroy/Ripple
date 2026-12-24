@@ -106,6 +106,10 @@ pub async fn simple(op: &str, req: &Value) -> Result<Value> {
         }
         "sync_rm" => remove(&root, &req),
         "find_dirs" => Ok(json!({"dirs": find(&root, req["query"].as_str().unwrap_or(""))})),
+        "find" => {
+            let (hits, more) = find_all(&root, req["query"].as_str().unwrap_or(""));
+            Ok(json!({"entries": hits, "more": more}))
+        }
         _ => bail!("unknown request"),
     })
     .await?
@@ -202,6 +206,47 @@ fn find(root: &Path, query: &str) -> Vec<String> {
     out
 }
 
+/// Files and folders under `root` with every word of `query` in their name, nearest first. True when there may be more than these.
+fn find_all(root: &Path, query: &str) -> (Vec<Value>, bool) {
+    let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+    let mut out = vec![];
+    if words.is_empty() {
+        return (out, false);
+    }
+    let started = Instant::now();
+    let mut level = vec![root.to_path_buf()];
+    while !level.is_empty() {
+        let mut next = vec![];
+        for dir in level {
+            if out.len() >= 300 || started.elapsed() > Duration::from_secs(8) {
+                return (out, true);
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            let mut kids: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+            kids.sort_by_key(|e| e.file_name());
+            for e in kids {
+                let name = e.file_name().to_string_lossy().to_string();
+                // file_type() doesn't follow links, so a link to a parent folder can't send this round in circles.
+                let Ok(kind) = e.file_type() else { continue };
+                if name.starts_with('.') || ignored(&name) || (kind.is_dir() && build_output(&e.path(), &name)) {
+                    continue;
+                }
+                let low = name.to_lowercase();
+                if words.iter().all(|w| low.contains(w)) {
+                    if let Ok(m) = std::fs::metadata(e.path()) {
+                        out.push(json!({"path": e.path().to_string_lossy(), "name": name, "dir": m.is_dir(), "size": m.len(), "mtime": mtime_ms(&m)}));
+                    }
+                }
+                if kind.is_dir() {
+                    next.push(e.path());
+                }
+            }
+        }
+        level = next;
+    }
+    (out, false)
+}
+
 /// Sends {"changed": true} each time something in the folder changes, until the phone closes the stream. The folder is listed about
 /// once a second, less often when listing it is slow, and only while a phone is watching.
 pub async fn watch<R, W>(req: Value, mut r: R, mut w: W) -> Result<()>
@@ -249,6 +294,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn finds_files_by_any_words_in_their_name() {
+        let d = scratch("findall");
+        std::fs::create_dir_all(d.join("a/b/Holiday plans")).unwrap();
+        std::fs::create_dir_all(d.join(".hidden")).unwrap();
+        std::fs::write(d.join("a/b/plans for the Holiday.txt"), "x").unwrap();
+        std::fs::write(d.join("a/other.txt"), "x").unwrap();
+        std::fs::write(d.join(".hidden/holiday plans.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&d, d.join("a/loop")).unwrap();
+        let (hits, more) = find_all(&d, "holiday PLANS");
+        let names: Vec<_> = hits.iter().map(|h| h["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["Holiday plans", "plans for the Holiday.txt"]);
+        assert!(!more && find_all(&d, "  ").0.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -186,7 +186,7 @@ public final class TerminalView extends View {
      */
     private String[] mAutoFillHints = new String[0];
 
-    private final boolean mAccessibilityEnabled;
+    private final AccessibilityManager mAccessibility;
 
     /** The {@link KeyEvent} is generated from a virtual keyboard, like manually with the {@link KeyEvent#KeyEvent(int, int)} constructor. */
     public final static int KEY_EVENT_SOURCE_VIRTUAL_KEYBOARD = KeyCharacterMap.VIRTUAL_KEYBOARD; // -1
@@ -337,8 +337,7 @@ public final class TerminalView extends View {
             }
         });
         mScroller = new Scroller(context);
-        AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
-        mAccessibilityEnabled = am.isEnabled();
+        mAccessibility = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
     }
 
 
@@ -662,7 +661,9 @@ public final class TerminalView extends View {
         mEmulator.clearScrollCounter();
 
         invalidate();
-        if (mAccessibilityEnabled) setContentDescription(getText());
+        // Ripple: only for a screen reader. Any accessibility service at all (a password manager, the Launcher's button) used to turn the whole
+        // screen into text again for every bit of output.
+        if (mAccessibility != null && mAccessibility.isTouchExplorationEnabled()) setContentDescription(getText());
     }
 
     /** This must be called by the hosting activity in {@link Activity#onContextMenuClosed(Menu)}
@@ -1647,9 +1648,19 @@ public final class TerminalView extends View {
         }
     }
 
+    /** Ripple: the cursor blinks only while someone can see it. */
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility != VISIBLE) stopTerminalCursorBlinker();
+        else if (mTerminalCursorBlinkerRate != 0) setTerminalCursorBlinkerState(true, true);
+    }
+
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        // Ripple: a blinker that isn't stopped goes on for as long as the app runs, and keeps this view and its terminal's whole history in memory.
+        stopTerminalCursorBlinker();
 
         if (mTextSelectionCursorController != null) {
             // Might solve the following exception

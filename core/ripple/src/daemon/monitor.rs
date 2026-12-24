@@ -21,6 +21,8 @@ pub struct Monitors {
 enum ClaudeState {
     Working,
     Ready,
+    /// At its prompt, but something it started itself is still running (a shell or an agent); it carries on when that ends.
+    Background,
     Limit,
     LimitAuto,
     Unknown,
@@ -70,21 +72,61 @@ fn claude_state(text: &str, program: &str) -> ClaudeState {
     }
     // Do not treat dialogs, interruptions, failures or running subagents as a
     // finished response, even when an input prompt is visible behind them.
-    if (status.contains('←') && status.contains("agent"))
-        || ["permission", "approve", "do you want to", "press enter to continue",
+    let prompt = lines.iter().rev().take(14).any(|line| line.trim_start().starts_with('❯'));
+    if prompt && !status.contains("esc to cancel") && works_in_background(&status) {
+        return ClaudeState::Background;
+    }
+    if ["permission", "approve", "do you want to", "press enter to continue",
         "interrupted", "error", "failed", "esc to cancel", "retrying",
         "agent running", "agents running"]
         .iter().any(|s| footer.contains(s))
     {
         return ClaudeState::Unknown;
     }
-    if lines.iter().rev().take(14).any(|line| line.trim_start().starts_with('❯'))
-        && ["shift+tab to cycle", "bypass permissions", "auto mode on", "accept edits", "plan mode", "? for shortcuts"]
+    if prompt && ["shift+tab to cycle", "bypass permissions", "auto mode on", "accept edits", "plan mode", "? for shortcuts"]
             .iter().any(|s| footer.contains(s))
     {
         return ClaudeState::Ready;
     }
     ClaudeState::Unknown
+}
+
+/// "1 shell", "2 shells", "← 1 agent" in the line under the prompt.
+fn works_in_background(status: &str) -> bool {
+    let words: Vec<&str> = status.split([' ', '·', ',', '\u{a0}']).filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|w| w[0].parse::<u32>().is_ok_and(|n| n > 0) && ["shell", "shells", "agent", "agents", "task", "tasks", "monitor", "monitors"].contains(&w[1]))
+}
+
+/// After this long at its prompt with something still running in the background (a server it started, say), it counts as finished.
+const BACKGROUND: Duration = Duration::from_secs(30 * 60);
+/// Nobody's words are interrupted: this long after the last key press nothing is typed for them.
+fn hands_off_time() -> Duration {
+    static T: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    // Shorter in tests only.
+    *T.get_or_init(|| Duration::from_secs(std::env::var("RIPPLE_TEST_HANDS_OFF").ok().and_then(|v| v.parse().ok()).unwrap_or(60)))
+}
+
+/// What Claude is doing in a session, in one word for the phone: working, ready, typing (someone is writing to it), background, limit or
+/// asking. None when it isn't running Claude.
+fn state_word(s: &Session) -> Option<&'static str> {
+    let (program, _) = s.foreground();
+    if !matches!(program.as_str(), "claude" | "claude-code") { return None; }
+    Some(match claude_state(&s.peek(), &program) {
+        ClaudeState::Working => "working",
+        ClaudeState::Ready if s.has_draft() || s.hands_off().0 < Duration::from_secs(5) => "typing",
+        ClaudeState::Ready => "ready",
+        ClaudeState::Background => "background",
+        ClaudeState::Limit | ClaudeState::LimitAuto => "limit",
+        ClaudeState::Unknown => "asking",
+    })
+}
+
+/// The monitors, and how Claude is doing in every session (also those nothing watches).
+pub fn overview(d: &Daemon) -> Value {
+    let mut v = d.monitors.list();
+    let sessions: Vec<_> = d.sessions.lock().unwrap().values().cloned().collect();
+    v["states"] = json!(sessions.iter().filter_map(|s| Some((s.id.to_string(), json!(state_word(s)?)))).collect::<serde_json::Map<_, _>>());
+    v
 }
 
 struct Watched {
@@ -96,7 +138,9 @@ struct Watched {
     label: String,
     // Used by the "send words" action only.
     nudges: u32,
-    sig: String,
+    draft_since: Option<Instant>,
+    told_draft: bool,
+    background_since: Option<Instant>,
     awaiting: Option<Instant>,
     stalls: u32,
     unknown_since: Option<Instant>,
@@ -117,18 +161,11 @@ fn screen_hash(text: &str) -> u64 {
 impl Watched {
     fn new(session: Arc<Session>) -> Self {
         Watched { session, busy: false, ready_since: None, limit: None, done: false, label: "Starting".into(),
-            nudges: 0, sig: String::new(), awaiting: None, stalls: 0, unknown_since: None, base_phrase: 0, dead: false, sent_screen: 0 }
+            nudges: 0, draft_since: None, told_draft: false, background_since: None, awaiting: None, stalls: 0, unknown_since: None, base_phrase: 0, dead: false, sent_screen: 0 }
     }
 }
 
 pub const DEFAULT_NUDGE: &str = "You stopped, but I'm not here to check and this is not finished. Go back over my original request line by line, find anything that is missing, half done or sloppy, and fix it. Test it properly, polish it until it is excellent, and do not cut corners or be lazy. Keep working on your own until it is truly complete.";
-
-/// The text on the line where the user types, so typing by a person is noticed.
-fn prompt_sig(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(14)..].iter().rev()
-        .find(|l| l.trim_start().starts_with('❯')).map(|l| l.trim().to_string()).unwrap_or_default()
-}
 
 fn squash(text: &str) -> String {
     text.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
@@ -327,7 +364,11 @@ impl Monitors {
                         }
                     } else {
                         let (program, _) = watched.session.foreground();
-                        let kind = claude_state(&watched.session.peek(), &program);
+                        let mut kind = claude_state(&watched.session.peek(), &program);
+                        if kind == ClaudeState::Background {
+                            // It goes on by itself when that ends, unless it is something that never does.
+                            if watched.background_since.get_or_insert_with(Instant::now).elapsed() >= BACKGROUND { kind = ClaudeState::Ready; }
+                        } else { watched.background_since = None; }
                         match kind {
                             ClaudeState::Working => {
                                 watched.busy = true; watched.ready_since = None; watched.done = false;
@@ -337,6 +378,10 @@ impl Monitors {
                                 let since = *watched.ready_since.get_or_insert_with(Instant::now);
                                 watched.done = since.elapsed() >= SETTLE;
                                 watched.label = if watched.done { "Response appears finished" } else { "Checking response" }.into();
+                            }
+                            ClaudeState::Background => {
+                                watched.busy = true; watched.ready_since = None; watched.done = false; watched.limit = None;
+                                watched.label = "Waiting for its background work".into();
                             }
                             ClaudeState::Limit | ClaudeState::LimitAuto => {
                                 watched.busy = false; watched.ready_since = None; watched.done = false;
@@ -436,23 +481,58 @@ async fn run_nudge(d: Arc<Daemon>, id: u64, mut subjects: Vec<Watched>) {
         }
         let mut log_new: Vec<Value> = vec![];
         let unlimited = max == 0;
-        let mut stop: Option<(&str, String)> = None;
+        let stop: Option<(&str, String)> = None;
         for w in &mut subjects {
             if w.dead || w.done { continue; }
             if w.session.ended.borrow().is_some() { w.dead = true; w.label = "Session ended".into(); continue; }
             let (program, _) = w.session.foreground();
             let text = w.session.peek();
-            let kind = claude_state(&text, &program);
+            let mut kind = claude_state(&text, &program);
+            if kind == ClaudeState::Background {
+                if send_now || w.background_since.get_or_insert_with(Instant::now).elapsed() >= BACKGROUND { kind = ClaudeState::Ready; }
+            } else { w.background_since = None; }
             match kind {
+                ClaudeState::Background => {
+                    w.busy = true; w.ready_since = None; w.limit = None; w.awaiting = None; w.unknown_since = None;
+                    w.label = "Waiting for its background work".into();
+                }
                 ClaudeState::Working => {
                     w.busy = true; w.ready_since = None; w.limit = None; w.stalls = 0; w.awaiting = None; w.unknown_since = None;
                     w.label = "Working".into();
                 }
                 ClaudeState::Ready => {
                     w.unknown_since = None; w.limit = None;
-                    let sig = prompt_sig(&text);
-                    // Somebody typing on the line restarts the wait, so words never land in a half written message.
-                    if sig != w.sig { w.sig = sig; w.ready_since = None; }
+                    // Somebody is writing: their half written message is theirs to finish, however long they think about it. Watching the
+                    // line they type on wasn't enough: it missed every line after the first, and a pause of 20 seconds.
+                    let (key, touch) = w.session.hands_off();
+                    let ours = w.awaiting.is_some_and(|a| key > a.elapsed());
+                    if w.session.has_draft() && ours {
+                        // Our own words are still in the box: the Enter after them was lost.
+                        if w.awaiting.is_some_and(|a| a.elapsed() > Duration::from_secs(4)) && w.stalls < 3 {
+                            w.stalls += 1;
+                            let _ = w.session.write(b"\r").await;
+                            w.sent_screen = screen_hash(&w.session.peek()); w.awaiting = Some(Instant::now());
+                            continue;
+                        }
+                    } else if w.session.has_draft() {
+                        let since = *w.draft_since.get_or_insert_with(Instant::now);
+                        w.ready_since = None; w.awaiting = None; w.busy = true;
+                        w.label = if key < hands_off_time() { "You are typing, so it waits" } else { "Waiting: there is a message in its box that was never sent" }.into();
+                        if !w.told_draft && since.elapsed() > Duration::from_secs(600) && key > Duration::from_secs(600) {
+                            w.told_draft = true;
+                            say(format!("{}: there is an unsent message in its box, so Ripple is not typing anything. Send or clear it to carry on", w.session.display_name()));
+                        }
+                        continue;
+                    }
+                    w.draft_since = None; w.told_draft = false;
+                    if key < hands_off_time() && !send_now {
+                        w.ready_since = None;
+                        w.label = "You were just typing, so it waits a minute".into();
+                        if w.awaiting.is_none() { w.busy = true; }
+                        continue;
+                    }
+                    // Reading along with the mouse or a finger: give that the usual wait from the last move.
+                    if touch < settle && w.ready_since.is_some_and(|r| r.elapsed() > touch) { w.ready_since = Some(Instant::now() - touch); }
                     if w.awaiting.is_some() && !w.busy && screen_hash(&text) != w.sent_screen {
                         w.busy = true; w.awaiting = None; w.stalls = 0; w.ready_since = None;
                     }
@@ -487,7 +567,8 @@ async fn run_nudge(d: Arc<Daemon>, id: u64, mut subjects: Vec<Watched>) {
                     let go = !paused && !maxed && stop.is_none()
                         && ((w.busy && waited >= settle) || (send_now && w.awaiting.is_none()));
                     if w.busy && !maxed { w.label = if paused { "Finished, paused".into() } else { format!("Finished, sending words in {} s", settle.saturating_sub(waited).as_secs()) }; }
-                    if go {
+                    // Looked at again right before typing: a key may have been pressed since the top of this round.
+                    if go && !w.session.has_draft() && (send_now || w.session.hands_off().0 > hands_off_time()) {
                         let messages: Vec<&str> = cfg["message"].as_str().unwrap_or(DEFAULT_NUDGE).split("\n---\n").map(str::trim).filter(|m| !m.is_empty()).collect();
                         let message = messages.get(w.nudges as usize % messages.len().max(1)).copied().unwrap_or(DEFAULT_NUDGE);
                         let clean: String = message.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -584,5 +665,9 @@ mod tests {
         assert_eq!(claude_state("Your usage limit has reset · Press enter to continue", "claude"), ClaudeState::Unknown);
         assert_eq!(claude_state("Usage limit reached · set to continue automatically at 3pm\n────────\n❯\n────────\n⏵⏵ auto mode on (shift+tab to cycle)", "claude"), ClaudeState::Limit);
         assert_eq!(claude_state(&format!("Error: request failed\n{ready}"), "claude"), ClaudeState::Unknown);
+        assert_eq!(claude_state(&format!("{ready} · 1 shell · ↓ to manage"), "claude"), ClaudeState::Background);
+        assert_eq!(claude_state(&format!("{ready} · ← 2 agents"), "claude"), ClaudeState::Background);
+        assert_eq!(claude_state(&format!("{ready} · 1 shell · esc to interrupt"), "claude"), ClaudeState::Working);
+        assert_eq!(claude_state(&format!("{ready} · ← for agents"), "claude"), ClaudeState::Ready);
     }
 }

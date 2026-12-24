@@ -44,7 +44,7 @@ object Notifier {
         val open = PendingIntent.getActivity(c, lostId(link), Intent(c, MainActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("computer", link.computer.fp),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         runCatching { nm.notify(lostId(link), Notification.Builder(c, CH_LOST).setSmallIcon(R.drawable.ic_stat_ripple).setContentTitle(title).setContentText(detail)
-            .setStyle(Notification.BigTextStyle().bigText("$detail Ripple keeps trying and clears this when it's back.")).setContentIntent(open).setAutoCancel(true).build()) }
+            .setStyle(Notification.BigTextStyle().bigText("$detail")).setContentIntent(open).setAutoCancel(true).build()) }
     }
     fun clearLost(c: Context, link: Link) { runCatching { c.getSystemService(NotificationManager::class.java).cancel(lostId(link)) } }
 
@@ -132,7 +132,7 @@ class RippleService : Service() {
             return START_NOT_STICKY
         }
         // Android stopped Ripple to free memory and has now started this again by itself: there is no connection yet, so make one.
-        if (intent == null && Ripple.active().isEmpty()) runCatching { Store.lastComputer(this)?.let { Ripple.link(it)?.start() } }
+        if (intent == null && Ripple.active().isEmpty()) runCatching { Store.lastComputer(this)?.let { fp -> if (System.currentTimeMillis() - Store.seenAt(this, fp) < 24 * 3600_000L) Ripple.link(fp)?.start() } }
         showStates()
         watchScreen()
         startNoteSync()
@@ -148,11 +148,16 @@ class RippleService : Service() {
         titles = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
             Ripple.changes.collectLatest {
                 val links = Ripple.active()
-                if (links.isEmpty()) return@collectLatest
+                // Nothing left to stay connected to: no notification, and no battery spent.
+                if (links.isEmpty()) { kotlinx.coroutines.delay(1500); if (Ripple.active().isEmpty()) { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }; return@collectLatest }
                 combine(links.map { it.state }) { now ->
                     val (on, off) = links.indices.partition { now[it] is LinkState.Connected }.let { (a, b) -> a.map { links[it] } to b.map { links[it] } }
-                    val title = if (on.isEmpty()) "Trying to reach " + off.joinToString { it.computer.name }
-                        else "Connected to " + on.joinToString { it.computer.name } + if (off.isEmpty()) "" else ", trying " + off.joinToString { it.computer.name }
+                    val away = off.filter { l -> Store.gone(this@RippleService, l.computer.fp) != null }; val trying = off - away.toSet()
+                    val title = listOfNotNull(
+                        on.takeIf { it.isNotEmpty() }?.joinToString(prefix = "Connected to ") { it.computer.name },
+                        trying.takeIf { it.isNotEmpty() }?.joinToString(prefix = if (on.isEmpty()) "Looking for " else "looking for ") { it.computer.name },
+                        away.takeIf { it.isNotEmpty() }?.joinToString { "${it.computer.name}: ${Presence.short(it.computer).replaceFirstChar(Char::lowercase)}" },
+                    ).joinToString(", ")
                     title to (on.ifEmpty { off }).first().computer.fp
                 }.distinctUntilChanged().collect { (t, fp) -> runCatching { getSystemService(NotificationManager::class.java).notify(1, note(t, fp)) } }
             }

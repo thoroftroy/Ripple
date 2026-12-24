@@ -1,5 +1,19 @@
 # Ripple changelog
 
+## v0.12.0
+
+For the computer: Ripple for Linux 0.1.40. Update it with the banner in the app; most of this works with an older one too, but the parts marked (0.1.40) need it.
+
+- **Fixed the out-of-memory crash** (reported 24 December). Each change of a terminal's width made room for its whole scrollback at once, every terminal you had looked at kept a cursor timer running that held on to all of its history even after the session ended, and the screen was turned into text again for every bit of output. All open terminals together now stay within a third of the app's memory; the ones you looked at longest ago forget their oldest lines first
+- **The phone knows why the computer is gone** (0.1.40). Before it sleeps, shuts down or restarts, the computer tells the phone. The phone says so and stops trying to connect until the computer is back or you ask
+- **No more "unreachable" notifications for a computer you aren't using.** Ripple stops looking for a computer it hasn't reached for a day, and only a computer in use has a notification. Ripple's background service stops when nothing is connected
+- **Ended sessions stay ended** (0.1.40). Ending a session closes everything in it at once and is saved at once; ending it while disconnected is remembered and done on the next connection
+- **The monitor never types over you** (0.1.40). It waits while you have something written in Claude's box and for a minute after your last key, notices when Claude is only waiting for a background job, and presses Enter again if its own words didn't go through
+- **A simpler monitor**: one place, with each Claude session's state and two switches, "Tell me when it's done" and "Keep it going". Everything else is under More
+- **Remote desktop controls reworked.** Trackpad by default, with Left, Hold, Scroll and Right buttons; two fingers tap for a right click, long press to drag, flick to keep scrolling. A row of shortcuts, Ctrl/Alt/Super that can be locked, full screen, and a short help
+- **Files saved to the computer can't get lost.** An edit is kept on the phone until the computer has it. If the file changed there meanwhile, that version is kept beside it
+- Wayfinder can search the computer's folders (fast with 0.1.40)
+
 ## v0.11.2
 
 The computer keeps Ripple for Linux 0.1.39.

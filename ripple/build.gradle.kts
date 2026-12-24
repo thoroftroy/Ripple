@@ -23,6 +23,7 @@ afterEvaluate {
 }
 
 android {
+    testOptions { unitTests.isReturnDefaultValues = true }
     packaging { jniLibs { useLegacyPackaging = true } }
     defaultConfig { ndk { abiFilters += listOf("arm64-v8a", "x86_64") } }
 }

@@ -37,8 +37,7 @@ async fn stopped_sessions_survive_a_shutdown_but_closed_ones_do_not() {
     bugs.kill();
     wait_ended(&d, bugs.id).await;
     // Closed on purpose (from the phone or the computer): it must not come back.
-    d.mark_closed(closed.id);
-    closed.kill();
+    d.close_session(&closed);
     wait_ended(&d, closed.id).await;
     d.save_sessions();
 
@@ -60,6 +59,6 @@ async fn stopped_sessions_survive_a_shutdown_but_closed_ones_do_not() {
     assert_eq!(d2.session(bugs_id).map(|s| s.display_name()), Some("C1-bugs".to_string()));
     let fresh = d2.new_session(None, Some("/tmp".into()), None, 80, 24).unwrap();
     assert!(fresh.id > keep_id && fresh.id > bugs_id, "a new session took a restored session's number");
-    for id in [keep_id, bugs_id, fresh.id] { if let Some(s) = d2.session(id) { d2.mark_closed(id); s.kill(); } }
+    for id in [keep_id, bugs_id, fresh.id] { if let Some(s) = d2.session(id) { d2.close_session(&s); } }
     let _ = std::fs::remove_dir_all(&dir);
 }

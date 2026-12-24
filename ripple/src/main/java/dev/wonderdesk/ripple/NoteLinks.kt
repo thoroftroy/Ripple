@@ -231,7 +231,7 @@ class NoteJob : android.app.job.JobService() {
             fps.forEach { fp ->
                 val link = Ripple.link(fp) ?: return@forEach
                 val mine = !link.wanted
-                runCatching { Transfers.handle(this, fp, 45_000); NoteLinks.syncAll(this, fp); FolderSync.catchUp(this) }
+                runCatching { Transfers.handle(this, fp, 45_000); Outbox.flushAndWait(this, fp, 120); NoteLinks.syncAll(this, fp); FolderSync.catchUp(this) }
                 // Don't leave a connection behind that nobody asked for.
                 if (mine && !Ripple.onScreen && !LinkProvider.inUse()) link.stop()
             }
@@ -244,7 +244,7 @@ class NoteJob : android.app.job.JobService() {
 
     companion object {
         private const val ID = 7100
-        private fun waitingFor(c: Context) = (NoteLinks.all(c).filter { it.waiting() }.map { it.fp } + FolderSync.waitingComputers(c)).distinct()
+        private fun waitingFor(c: Context) = (NoteLinks.all(c).filter { it.waiting() }.map { it.fp } + FolderSync.waitingComputers(c) + Outbox.computers(c)).distinct()
         fun schedule(c: Context) {
             val js = c.getSystemService(android.app.job.JobScheduler::class.java)
             if (js.getPendingJob(ID) != null) return   // keeps its place in the queue

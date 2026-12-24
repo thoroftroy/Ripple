@@ -16,6 +16,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,6 +42,19 @@ private val COMMAND_TINT = Color(0xFF2E9E44)
 private val SLEEP_TINT = Color(0xFF5B5FD6)
 private val NOTIFY_TINT = Color(0xFF1E7FE8)
 
+private class Watch(val session: SessionInfo, val state: String, val done: JSONObject?, val keep: JSONObject?, val label: String)
+
+/** What Claude is doing, in words, with a colour. */
+private fun stateWords(s: String): Pair<String, Color> = when (s) {
+    "working" -> "Working" to Color(0xFF1E7FE8)
+    "ready" -> "Finished, waiting for you" to Color(0xFF2E9E44)
+    "typing" -> "You are writing to it" to Color(0xFF8A5CD6)
+    "background" -> "Waiting for its background work" to Color(0xFF1E7FE8)
+    "limit" -> "At a usage limit" to Color(0xFFE8831E)
+    "asking" -> "Needs an answer from you" to Color(0xFFE8831E)
+    else -> "" to Color(0xFF7A7F87)
+}
+
 private fun looksLikeClaude(s: SessionInfo) = listOf(s.program, s.title, s.name).any { "claude" in it.lowercase() }
 
 /**
@@ -51,20 +65,30 @@ private fun looksLikeClaude(s: SessionInfo) = listOf(s.program, s.title, s.name)
 fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolean, usage: Usage?, showStats: () -> Unit) {
     val p = wonderPalette()
     val toast = LocalToast.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     var mode by remember { mutableStateOf("claude") }               // claude or exit_success
     var selected by remember { mutableStateOf(setOf<Int>()) }
     var condition by remember { mutableStateOf("all") }
     var action by remember { mutableStateOf("notify") }
     var command by remember { mutableStateOf("") }
     var runCommand by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf(DEFAULT_WORDS) }
-    var maxNudges by remember { mutableStateOf(20) }
+    var message by remember { mutableStateOf(Store.keepWords(context) ?: DEFAULT_WORDS) }
+    var maxNudges by remember { mutableStateOf(Store.keepTimes(context)) }
     var hours by remember { mutableStateOf(0) }
     var cwd by remember(link) { mutableStateOf(link.computer.home) }
     var items by remember { mutableStateOf<List<JSONObject>?>(null) }
     var confirm by remember { mutableStateOf(false) }
     var starting by remember { mutableStateOf(false) }
     var showEarlier by remember { mutableStateOf(false) }
+    // Which sessions run Claude and how each is doing, from the computer (null: an older Ripple there, which doesn't say).
+    var states by remember { mutableStateOf<Map<Int, String>?>(null) }
+    var more by rememberSaveable { mutableStateOf(false) }
+    var tuning by rememberSaveable { mutableStateOf(false) }
+    fun takeList(obj: JSONObject) {
+        val list = obj.optJSONArray("monitors") ?: JSONArray()
+        items = (0 until list.length()).mapNotNull { list.optJSONObject(it) }.sortedByDescending { it.optLong("created") }
+        states = obj.optJSONObject("states")?.let { o -> o.keys().asSequence().mapNotNull { k -> k.toIntOrNull()?.let { it to o.optString(k) } }.toMap() }
+    }
     val scope = rememberCoroutineScope()
     val claudeSessions = sessions.filter(::looksLikeClaude)
     // The terminal's keyboard has no business over this form; fields bring it back when tapped.
@@ -77,8 +101,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
     }
     fun refreshList() = scope.launch {
         withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "monitor_list")) }.onSuccess { obj ->
-            val list = obj.optJSONArray("monitors") ?: JSONArray()
-            items = (0 until list.length()).mapNotNull { list.optJSONObject(it) }.sortedByDescending { it.optLong("created") }
+            takeList(obj)
         }
     }
     // Only while you can see it: a screen left open keeps running in the background otherwise, asking every few seconds.
@@ -87,10 +110,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         if (!connected || !resumed) return@LaunchedEffect
         while (isActive) {
             val r = withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "monitor_list")) }
-            r.onSuccess { obj ->
-                val list = obj.optJSONArray("monitors") ?: JSONArray()
-                items = (0 until list.length()).mapNotNull { list.optJSONObject(it) }.sortedByDescending { it.optLong("created") }
-            }.onFailure { if (items == null) items = emptyList() }
+            r.onSuccess { takeList(it) }.onFailure { if (items == null) items = emptyList() }
             // Faster while something is counting down, so the seconds tick smoothly.
             delay(if (items.orEmpty().any { it.optString("status") == "countdown" }) 1000 else 3000)
         }
@@ -141,13 +161,93 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         r.onFailure { toast(friendlyError(it.message, link.computer.name)) }; refreshList()
     }
     val list = items.orEmpty()
-    val active = list.filter { it.optString("status") in setOf("watching", "countdown", "running") }
+    fun only(item: JSONObject): Int? = item.optJSONArray("sessions")?.takeIf { it.length() == 1 }?.optJSONObject(0)?.optInt("id")
+    val live = list.filter { it.optString("status") in setOf("watching", "countdown", "running") && it.optString("mode") == "claude" }
+    val watches = sessions.filter { states?.containsKey(it.id) ?: looksLikeClaude(it) }.map { s ->
+        val done = live.firstOrNull { only(it) == s.id && it.optString("action") == "notify" }; val keep = live.firstOrNull { only(it) == s.id && it.optString("action") == "nudge" }
+        Watch(s, states?.get(s.id).orEmpty(), done, keep, (keep ?: done)?.optJSONArray("sessions")?.optJSONObject(0)?.optString("status").orEmpty())
+    }
+    val simple = watches.flatMap { listOfNotNull(it.done?.optInt("id"), it.keep?.optInt("id")) }.toSet()
+    /** One switch: turns a watch for one session on or off. Shown at once, put back if the computer says no. */
+    var busy by remember { mutableStateOf(setOf<String>()) }
+    fun flip(w: Watch, what: String, on: Boolean) {
+        val k = "${w.session.id}$what"; busy = busy + k
+        scope.launch {
+            val old = if (what == "nudge") w.keep else w.done
+            val r = withContext(Dispatchers.IO) {
+                if (on) link.ask(JSONObject().put("op", "monitor_start").put("sessions", JSONArray(listOf(w.session.id))).put("mode", "claude").put("condition", "all").put("action", what)
+                    .put("message", message.trim().ifBlank { DEFAULT_WORDS }).put("max_nudges", maxNudges).put("until_hours", hours).put("cwd", cwd))
+                else link.ask(JSONObject().put("op", "monitor_cancel").put("id", old?.optInt("id") ?: 0))
+            }
+            r.onFailure { toast(friendlyError(it.message, link.computer.name)) }
+            withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "monitor_list")) }.onSuccess { takeList(it) }
+            busy = busy - k
+        }
+    }
+    /** New words or limits also count for the sessions already being kept going. */
+    fun retune() {
+        Store.setKeep(context, message, maxNudges)
+        watches.mapNotNull { it.keep }.forEach { k -> edit(k.optInt("id"), JSONObject().put("message", message.trim()).put("max_nudges", maxNudges).put("until_hours", hours)) }
+    }
+    val active = list.filter { it.optString("status") in setOf("watching", "countdown", "running") && it.optInt("id") !in simple }
     val earlier = list.filter { it !in active }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
 
+        Panel(title = "Claude", footer = if (watches.isEmpty()) null else "Works on ${link.computer.name} itself, also when this phone is off. Nothing is ever typed while you are writing or within a minute of your last key.") {
+            if (watches.isEmpty()) Text(if (!connected) "Connect to ${link.computer.name} to see its sessions." else if (items == null) "Looking at the sessions…" else "Claude isn't running in any session. Start it in one and it shows up here.",
+                Modifier.panelItem(0, 1).padding(16.dp), style = MaterialTheme.typography.bodyMedium, color = p.secondaryText)
+            watches.forEachIndexed { i, w ->
+                Column(Modifier.panelItem(i, watches.size).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    val (words, tint) = stateWords(w.state)
+                    Text(w.session.name.ifBlank { "Session ${w.session.id}" }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (words.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(8.dp).clip(CircleShape).background(tint)); Spacer(Modifier.width(7.dp))
+                        Text(words, style = MaterialTheme.typography.bodyMedium, color = p.secondaryText)
+                    }
+                    WatchSwitch("Tell me when it's done", "One notification, then this turns itself off", w.done != null, "${w.session.id}notify" in busy, connected) { flip(w, "notify", it) }
+                    val times = w.keep?.optInt("nudges") ?: 0
+                    WatchSwitch("Keep it going", when {
+                        w.keep == null -> "Tells it to carry on whenever it stops"
+                        w.keep.optBoolean("paused") -> "Paused"
+                        else -> listOf(w.label, if (times == 0) "" else if (times == 1) "sent once" else "sent $times times").filter { it.isNotBlank() }.joinToString(" · ")
+                    }, w.keep != null, "${w.session.id}nudge" in busy, connected) { flip(w, "nudge", it) }
+                }
+                if (i < watches.lastIndex) PanelDivider(0.dp)
+            }
+        }
+        if (watches.isNotEmpty()) Panel {
+            Row(Modifier.panelItem(0, 1).fillMaxWidth().clickable { if (tuning) retune(); tuning = !tuning }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("What “Keep it going” says", style = MaterialTheme.typography.titleSmall)
+                    if (!tuning) Text(when (message) { DEFAULT_WORDS -> "Polish it"; TEST_WORDS -> "Test everything"; CONTINUE_WORDS -> "Just continue"; else -> message } + if (maxNudges == 0) ", as often as it takes" else ", at most $maxNudges times",
+                        style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Text(if (tuning) "Done" else "Change", color = p.accent, style = MaterialTheme.typography.labelLarge)
+            }
+            if (tuning) Column(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Chip("Polish it", message == DEFAULT_WORDS, { message = DEFAULT_WORDS; retune() })
+                    Chip("Test everything", message == TEST_WORDS, { message = TEST_WORDS; retune() })
+                    Chip("Just continue", message == CONTINUE_WORDS, { message = CONTINUE_WORDS; retune() })
+                }
+                Field(message, { message = it.take(2000) }, "In your own words", singleLine = false, minLines = 3)
+                Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("At most", style = MaterialTheme.typography.bodyMedium, color = p.secondaryText)
+                    for (n in listOf(3, 10, 20, 50)) Chip("$n times", maxNudges == n, { maxNudges = n; retune() })
+                    Chip("No limit", maxNudges == 0, { maxNudges = 0; retune() })
+                }
+                Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("For", style = MaterialTheme.typography.bodyMedium, color = p.secondaryText)
+                    Chip("Any time", hours == 0, { hours = 0; retune() })
+                    for (h in listOf(1, 3, 6, 12)) Chip("$h h", hours == h, { hours = h; retune() })
+                }
+                Text("It waits at questions and usage limits, and stops when it is ignored three times.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+            }
+        }
+
         // What is being watched right now comes first: a countdown is something you may want to stop.
-        if (active.isNotEmpty()) Panel(title = "Watching now") {
+        if (active.isNotEmpty()) Panel(title = "Also watching") {
             active.forEachIndexed { i, item ->
                 MonitorCard(item, link.computer.name, Modifier.panelItem(i, active.size), onEdit = { body -> edit(item.optInt("id"), body) }) {
                     scope.launch {
@@ -159,7 +259,8 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
             }
         }
 
-        Panel(title = "New monitor", footer = "Runs on ${link.computer.name}, so it keeps watching when this phone is off or away. Claude is judged from its screen, so now and then it may guess wrong.") {
+        WButton(if (more) "Hide the other options" else "More: sleep or run something afterwards", { more = !more }, Modifier.fillMaxWidth(), kind = ButtonKind.Plain)
+        if (more) Panel(title = "When something finishes", footer = "Runs on ${link.computer.name}, so it keeps watching when this phone is off or away. Claude is judged from its screen, so now and then it may guess wrong.") {
             Column(Modifier.panelItem(0, 1).padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 StepTitle(1, "Watch for")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -210,35 +311,10 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
                 }
 
                 StepTitle(3, "Then")
-                if (mode == "claude") ChoiceTile("Keep it working", "Types your words to Claude each time it truly finishes, so it carries on while you are away. Not at a usage limit or a question",
-                    WonderIcons.Edit, CLAUDE_TINT, action == "nudge", Modifier.fillMaxWidth()) { action = "nudge" }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ChoiceTile("Notify me", "On this phone", WonderIcons.Notifications, NOTIFY_TINT, action == "notify", Modifier.weight(1f)) { action = "notify" }
                     ChoiceTile("Sleep", "Put ${link.computer.name} to sleep", WonderIcons.Bedtime, SLEEP_TINT, action == "sleep", Modifier.weight(1f)) { action = "sleep" }
                     ChoiceTile("Run", "A command of yours", WonderIcons.PlayArrow, COMMAND_TINT, action == "command", Modifier.weight(1f)) { action = "command" }
-                }
-                if (action == "nudge") {
-                    Field(message, { message = it.take(2000) }, "What to say to Claude", singleLine = false, minLines = 4)
-                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Chip("Polish it", message == DEFAULT_WORDS, { message = DEFAULT_WORDS })
-                        Chip("Test everything", message == TEST_WORDS, { message = TEST_WORDS })
-                        Chip("Just continue", message == CONTINUE_WORDS, { message = CONTINUE_WORDS })
-                    }
-                    Text("Put a line with --- between several messages and they are used in turn.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
-                    Text("Stop after", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
-                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Chip("No limit", maxNudges == 0, { maxNudges = 0 })
-                        for (n in listOf(3, 10, 20, 50, 200)) Chip("$n times", maxNudges == n, { maxNudges = n })
-                    }
-                    if (maxNudges == 0) Text("Keeps going until you tap Stop, the time limit is reached or Claude says it is truly finished. It still waits while you type, at questions and at usage limits, and stops a session that ignores it three times.",
-                        style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
-                    Text("Or after", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
-                    Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Chip("No time limit", hours == 0, { hours = 0 })
-                        for (h in listOf(1, 3, 6, 12, 24)) Chip("$h h", hours == h, { hours = h })
-                    }
-                    Text("It waits until Claude has sat finished at its prompt for 20 seconds, never types while you are typing, and stops if Claude ignores it three times. It only reads the screen, so you can still jump in at any time.",
-                        style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
                 }
                 if (action == "command") Field(command, { command = it }, "Command to run, like systemctl poweroff")
                 if (action == "sleep" || action == "command") Text("You get 30 seconds to cancel first, from here or the notification.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
@@ -255,7 +331,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
             }
         }
 
-        if (earlier.isNotEmpty()) Panel(title = "Earlier", trailing = {
+        if (more && earlier.isNotEmpty()) Panel(title = "Earlier", trailing = {
             Text(if (showEarlier) "Hide" else "Show ${earlier.size}", Modifier.clickable { showEarlier = !showEarlier }.padding(6.dp), color = p.accent, style = MaterialTheme.typography.labelLarge)
         }) {
             if (showEarlier) earlier.take(10).let { shown ->
@@ -268,14 +344,28 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
         if (items == null && connected) LoadingStatus("Asking ${link.computer.name} what it is watching…", compact = true)
     }
 
-    if (confirm && action == "nudge") {
-        ConfirmDialog("Keep Claude working?", "$summary\n\nIt types this into the selected sessions:\n${message.trim().take(300)}\n\nClaude is judged from its screen, so it can occasionally be wrong. You can pause, send now or stop it from the list.",
-            "Start", { confirm = false; start() }, { confirm = false })
-    } else if (confirm) {
+    if (confirm) {
         val what = if (action == "sleep") "${link.computer.name} goes to sleep" else "this runs on ${link.computer.name}:\n${command.trim()}"
         ConfirmDialog("Start this monitor?", "$summary\n\nWhen it happens you get 30 seconds to cancel, then $what" +
             (if (mode == "claude") "\n\nClaude is judged from its screen, so it can occasionally be wrong." else ""),
             "Start", { confirm = false; start() }, { confirm = false }, danger = true)
+    }
+}
+
+/** A switch with room for how it is going. */
+@Composable
+private fun WatchSwitch(title: String, detail: String, on: Boolean, busy: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
+    val p = wonderPalette()
+    // Moves the moment it is touched; the computer's answer follows.
+    var shown by remember { mutableStateOf(on) }
+    LaunchedEffect(on, busy) { if (!busy) shown = on }
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled && !busy) { shown = !shown; onChange(shown) }.padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = p.text)
+            if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall, color = p.secondaryText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        androidx.compose.material3.Switch(shown, { shown = it; onChange(it) }, enabled = enabled && !busy,
+            colors = androidx.compose.material3.SwitchDefaults.colors(checkedTrackColor = if (p.look == WonderLook.AQUA) Color(0xFF34C759) else p.accent, checkedThumbColor = Color.White))
     }
 }
 

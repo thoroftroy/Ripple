@@ -78,6 +78,12 @@ object PowerSchedules {
         val comp = Store.computer(c, fp) ?: return false
         if (action == "wake") { Wake.send(comp); return true }
         val link = Ripple.link(fp) ?: return false
+        // Only for this: a timer for a computer that is off must not leave the phone looking for it all day.
+        val mine = !link.wanted
+        try { return performOn(c, link, fp, action) } finally { if (mine && !Ripple.onScreen) link.stop() }
+    }
+
+    private fun performOn(c: Context, link: Link, fp: String, action: String): Boolean {
         link.start()
         var waited = 0
         while (link.state.value !is LinkState.Connected && waited < 25) { Thread.sleep(1000); waited++ }
@@ -110,8 +116,7 @@ private fun statusLine(c: Computer, st: LinkState): Pair<String, Color> = when (
     is LinkState.Connected -> "Awake and connected" to Color(0xFF2E9E44)
     is LinkState.Connecting -> st.step to Color(0xFFE39A12)
     is LinkState.Offline -> {
-        val off = Store.poweredOffAt(Ripple.app, c.fp)
-        (if (off > 0 && System.currentTimeMillis() - off < 24 * 3_600_000L) "Shut down from this phone" else Presence.short(c)) to Color(0xFF7A7F87)
+        Presence.short(c) to Color(0xFF7A7F87)
     }
     LinkState.Idle -> "Checking…" to Color(0xFF7A7F87)
 }
@@ -128,7 +133,12 @@ fun PowerManagerScreen(onBack: () -> Unit) {
     var ecoTick by remember { mutableStateOf(0) }
     val toast: (String) -> Unit = { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show() }
     // Look for every computer as soon as this screen opens, so each shows whether it is awake.
-    LaunchedEffect(computers) { computers.forEach { runCatching { Ripple.link(it.fp)?.start() } } }
+    // Those nobody was using are let go again on the way out.
+    DisposableEffect(computers) {
+        val mine = computers.mapNotNull { Ripple.link(it.fp) }.filter { !it.wanted }
+        computers.forEach { runCatching { Ripple.link(it.fp)?.start() } }
+        onDispose { mine.forEach { it.stop() } }
+    }
     fun run(c: Computer, action: String, doneText: String) {
         scope.launch {
             val link = Ripple.link(c.fp)

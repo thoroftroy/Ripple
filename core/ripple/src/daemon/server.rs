@@ -108,7 +108,7 @@ where
         "clip_list" => json!({"clips": d.clips.lock().unwrap().clone(), "enabled": d.cfg.read().unwrap().clipboard_sync}),
         "clip_clear" => { d.clips.lock().unwrap().clear(); json!({"ok": true}) }
         "sessions" => json!({"sessions": d.list_sessions()}),
-        "monitor_list" => d.monitors.list(),
+        "monitor_list" => super::monitor::overview(&d),
         "monitor_start" => super::monitor::Monitors::start(&d, &req),
         "monitor_edit" => d.monitors.edit(&req),
         "monitor_cancel" => d.monitors.cancel(req["id"].as_u64().unwrap_or(0)),
@@ -147,10 +147,10 @@ where
                 Err(e) => err(e.to_string()),
             }
         }
-        "kill" => match d.session(req["id"].as_u64().unwrap_or(0) as u32) {
+        // "created" comes from a phone that could only ask later (it was out of reach): the number may belong to another session by now.
+        "kill" => match d.session(req["id"].as_u64().unwrap_or(0) as u32).filter(|s| req["created"].as_u64().is_none_or(|c| c == s.created)) {
             Some(s) => {
-                d.mark_closed(s.id);
-                s.kill();
+                d.close_session(&s);
                 json!({"ok": true})
             }
             None => err("That session has already ended"),
@@ -169,7 +169,9 @@ where
         },
         "input" => match d.session(req["id"].as_u64().unwrap_or(0) as u32) {
             Some(s) => {
-                s.write(req["text"].as_str().unwrap_or("").as_bytes()).await?;
+                let text = req["text"].as_str().unwrap_or("").as_bytes();
+                s.by_hand(text);
+                s.write(text).await?;
                 json!({"ok": true})
             }
             None => err("That session has ended"),
@@ -228,7 +230,7 @@ where
             Ok(v) => v,
             Err(e) => err(e.to_string()),
         },
-        "sync_tree" | "sync_rm" | "find_dirs" => match super::folder::simple(&op, &req).await {
+        "sync_tree" | "sync_rm" | "find_dirs" | "find" => match super::folder::simple(&op, &req).await {
             Ok(v) => v,
             Err(e) => err(e.to_string()),
         },
@@ -359,6 +361,7 @@ where
 {
     let mut rx = d.events.subscribe();
     proto::write_json(&mut w, &json!({"ok": true, "sessions": d.list_sessions(), "computer": d.info()})).await?;
+    if let Some(ev) = super::going::leaving() { proto::write_json(&mut w, &ev).await?; }
     if peer.local {
         let list: Vec<Value> = d.pending.lock().unwrap().iter().map(|(k, p)| json!({"event": "pair_request", "request": k, "device": p.device, "compare": p.compare})).collect();
         for ev in list {
@@ -489,6 +492,7 @@ where
                 f = input.recv() => match f {
                     Some(Frame::Data(bytes)) => {
                         if sized && !super::session::automatic(&bytes) { sess.used(me); sess.apply_size(); }
+                        sess.by_hand(&bytes);
                         sess.write(&bytes).await?;
                     }
                     Some(Frame::Json(v)) => {

@@ -46,13 +46,16 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** X keysyms the phone sends for keys a soft keyboard lacks. */
 private object Sym {
     const val ESC = 0xff1b; const val TAB = 0xff09; const val ENTER = 0xff0d; const val BACKSPACE = 0xff08; const val DELETE = 0xffff
     const val LEFT = 0xff51; const val UP = 0xff52; const val RIGHT = 0xff53; const val DOWN = 0xff54
-    const val HOME = 0xff50; const val END = 0xff57; const val PGUP = 0xff55; const val PGDN = 0xff56
+    const val INSERT = 0xff63; const val HOME = 0xff50; const val END = 0xff57; const val PGUP = 0xff55; const val PGDN = 0xff56
     const val CTRL = 0xffe3; const val ALT = 0xffe9; const val SUPER = 0xffeb; const val SHIFT = 0xffe1
     fun f(n: Int) = 0xffbe + n - 1
 }
@@ -101,6 +104,15 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
     val sender = remember { Executors.newSingleThreadExecutor() }
     var stream by remember { mutableLongStateOf(0L) }
     val wm = remember(fp) { WindowControl(link) }
+    var full by rememberSaveable { mutableStateOf(false) }
+    var help by remember { mutableStateOf(!Store.desktopHelpSeen(context)) }
+    /** The left button is held down by the Hold switch, so drags carry something along. */
+    var held by remember { mutableStateOf(false) }
+    /** Modifier keys that stay down until tapped again (held down longer), instead of for the next key only. */
+    val locked = remember { mutableStateMapOf<Int, Boolean>() }
+    val glide = rememberCoroutineScope()
+    var gliding by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    fun buzz() { runCatching { context.getSystemService(android.os.Vibrator::class.java)?.vibrate(android.os.VibrationEffect.createOneShot(18, 120)) } }
 
     fun send(o: JSONObject) { val s = stream; if (s != 0L) runCatching { sender.execute { runCatching { Native.writeJson(s, o.toString()) } } } }
     // Only the newest pointer position matters: on a slow connection, moves that haven't left yet are replaced instead of piling up.
@@ -110,10 +122,29 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
         if (move.getAndSet(p) == null && s != 0L) runCatching { sender.execute { move.getAndSet(null)?.let { m -> runCatching { Native.writeJson(s, JSONObject().put("t", "move").put("x", m.x).put("y", m.y).toString()) } } } }
     }
     fun heldMods() = org.json.JSONArray().apply { mods.filterValues { it }.keys.forEach { put(it) } }
-    fun key(sym: Int) { send(JSONObject().put("t", "key").put("sym", sym).put("mods", heldMods())); mods.clear() }
+    fun key(sym: Int) { send(JSONObject().put("t", "key").put("sym", sym).put("mods", heldMods())); mods.keys.toList().forEach { if (locked[it] != true) mods.remove(it) } }
+    fun combo(sym: Int, vararg with: Int) = send(JSONObject().put("t", "key").put("sym", sym).put("mods", org.json.JSONArray(with.toList())))
+    fun button(b: Int, down: Boolean) = send(JSONObject().put("t", if (down) "down" else "up").put("b", b).put("x", cursor.x).put("y", cursor.y))
+    /** Turns finger movement into notches of the mouse wheel; what is left over counts for the next move. */
+    val wheel = remember { FloatArray(2) }
+    fun scroll(dx: Float, dy: Float, notch: Float) {
+        wheel[0] += dx; wheel[1] += dy
+        while (abs(wheel[1]) >= notch) { send(JSONObject().put("t", "click").put("b", if (wheel[1] > 0) 4 else 5)); wheel[1] -= notch * Math.signum(wheel[1]) }
+        while (abs(wheel[0]) >= notch) { send(JSONObject().put("t", "click").put("b", if (wheel[0] > 0) 6 else 7)); wheel[0] -= notch * Math.signum(wheel[0]) }
+    }
+    /** Scrolling goes on for a moment after a flick, slowing down, like everywhere else on a phone. [speed] in pixels per second. */
+    fun flick(speed: Float, notch: Float) {
+        gliding?.cancel()
+        if (abs(speed) < 500f) return
+        gliding = glide.launch {
+            var v = speed.coerceIn(-9000f, 9000f)
+            while (abs(v) > 120f) { kotlinx.coroutines.delay(16); scroll(0f, v * .016f, notch); v *= .945f }
+        }
+    }
     fun click(button: Int, at: Offset) = send(JSONObject().put("t", "click").put("b", button).put("x", at.x).put("y", at.y))
 
-    DisposableEffect(Unit) { onDispose { sender.shutdown() } }
+    DisposableEffect(Unit) { onDispose { gliding?.cancel(); if (held) button(1, false); sender.shutdown() } }
+    LaunchedEffect(stream) { if (stream == 0L) held = false }
 
     // Where the picture sits in the box (fit, then zoomed and panned), and the mapping from touches to screen pixels.
     // Read through functions so the touch handler always sees the current zoom, pan and monitor.
@@ -276,28 +307,27 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
     LaunchedEffect(typing) { if (typing) { kotlinx.coroutines.delay(60); runCatching { focus.requestFocus() }; keyboard?.show() } else keyboard?.hide() }
 
     val shownBase = base
-    WonderApp(appName = "Ripple", about = "Ripple", title = name,
-        subtitle = if (error != null) "Not connected" else if (shownBase == null) step else rate.ifEmpty { "Remote desktop" },
-        onBack = onBack,
-        actions = {
-            if (mons.size > 1) ToolbarButton(WonderIcons.SwapHoriz, "Show the other screen", {
-                val next = if (monitor + 1 >= mons.size) -1 else monitor + 1
-                showMonitor(next); toast(if (next < 0) "All screens" else mons[next].first)
-            })
-            ToolbarButton(if (trackpad) WonderIcons.Mouse else WonderIcons.TouchApp, if (trackpad) "Trackpad: drag moves the pointer. Tap for touch" else "Touch: tap where you want to click. Tap for trackpad", {
-                trackpad = !trackpad; Store.setDesktopTrackpad(context, trackpad)
-                toast(if (trackpad) "Trackpad: drag to move the pointer, tap to click, tap then drag to hold the button, two fingers to scroll" else "Touch: tap where you want to click, drag to drag, hold for a right click")
-            })
-        }) {
+    // The bars at the top and bottom of the phone go away with the toolbar, so the computer gets the whole screen.
+    val window = (androidx.compose.ui.platform.LocalView.current.context as? android.app.Activity)?.window
+    DisposableEffect(full) {
+        val bars = window?.insetsController
+        if (full) { bars?.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE; bars?.hide(android.view.WindowInsets.Type.systemBars()) }
+        onDispose { if (full) bars?.show(android.view.WindowInsets.Type.systemBars()) }
+    }
+    if (full) androidx.activity.compose.BackHandler { full = false }
+    val body by rememberUpdatedState<@Composable () -> Unit> {
         Column(Modifier.fillMaxSize().background(Color.Black)) {
             Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged { boxSize = it; pan = clampPan(zoom, pan) }
-                .pointerInput(trackpad) {
+                .pointerInput(trackpad, mons, monitor) {
                     var lastTap = 0L; var lastTapAt = Offset.Zero
+                    val notch = 24.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown()
+                        gliding?.cancel()
+                        val speed = androidx.compose.ui.input.pointer.util.VelocityTracker(); var most = 1; var travelled = 0f
                         val start = down.position
                         var moved = false; var longDone = false; var dragging = false; var multi = false
-                        var lastCentroid = start; var lastSpan = 0f; var scrollAcc = Offset.Zero; var pinching = false; var spanStart = 0f
+                        var lastCentroid = start; var lastSpan = 0f; var scrolled = false; var pinching = false; var spanStart = 0f
                         var three = false; var swipe = Offset.Zero; var swiped = false; var fingers = 0
                         val t0Wall = System.currentTimeMillis()
                         // Trackpad: a tap and then a drag holds the left button, to move windows and select text.
@@ -306,15 +336,16 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
                             val waitLong = !moved && !longDone && !multi
                             val ev = if (waitLong) withTimeoutOrNull((550 - (System.currentTimeMillis() - t0Wall)).coerceAtLeast(1)) { awaitPointerEvent() } else awaitPointerEvent()
                             if (ev == null) {
-                                longDone = true
-                                // Hold: right click (a menu), where the finger is or at the pointer.
-                                click(3, if (trackpad) cursor else toScreen(start))
-                                (context.getSystemService(android.os.Vibrator::class.java))?.vibrate(android.os.VibrationEffect.createOneShot(18, 120))
+                                buzz()
+                                // Trackpad: holding still picks something up, and moving then drags it. Touch: a right click where the finger is.
+                                if (trackpad) { if (!dragging && !held) { button(1, true); dragging = true }; moved = true }
+                                else { longDone = true; cursor = toScreen(start); click(3, cursor) }
                                 continue
                             }
                             val pressed = ev.changes.filter { it.pressed }
                             if (pressed.isEmpty()) break
                             if (pressed.size >= 2) {
+                                most = maxOf(most, pressed.size)
                                 val c = pressed.fold(Offset.Zero) { a, ch -> a + ch.position } / pressed.size.toFloat()
                                 val span = hypot(pressed[0].position.x - pressed[1].position.x, pressed[0].position.y - pressed[1].position.y)
                                 // A finger more or less moves the middle: start measuring again.
@@ -323,20 +354,19 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
                                     if (pressed.size >= 3) three = true
                                     if (dragging) { send(JSONObject().put("t", "up").put("b", 1)); dragging = false }
                                 } else {
-                                    val d = c - lastCentroid
+                                    val d = c - lastCentroid; travelled += d.getDistance() + abs(span - lastSpan)
+                                    speed.addPosition(ev.changes[0].uptimeMillis, c)
                                     if (!three && !pinching && spanStart > 0 && abs(span / spanStart - 1f) > 0.1f) pinching = true
                                     if (three) {
                                         // Three fingers sideways: the next or previous workspace. Up and down: scroll.
                                         swipe += d
                                         if (!swiped && abs(swipe.x) > 70.dp.toPx() && abs(swipe.x) > abs(swipe.y) * 1.5f) { swiped = true; wm.neighbour(if (swipe.x < 0) 1 else -1) { toast(it) } }
-                                        if (!swiped && abs(swipe.y) > abs(swipe.x)) scrollAcc += Offset(0f, d.y)
+                                        if (!swiped && abs(swipe.y) > abs(swipe.x)) scroll(0f, d.y, notch)
                                     } else if (pinching) {
                                         zoomAt(zoom * (if (lastSpan > 0) span / lastSpan else 1f), c); pan = clampPan(zoom, pan + d)
                                     } else if (zoom > 1.01f && !trackpad) pan = clampPan(zoom, pan + d)
-                                    else scrollAcc += d // Two fingers scroll the computer, like a laptop trackpad.
-                                    val notch = 28.dp.toPx()
-                                    while (abs(scrollAcc.y) >= notch) { send(JSONObject().put("t", "click").put("b", if (scrollAcc.y > 0) 4 else 5)); scrollAcc = scrollAcc.copy(y = scrollAcc.y - notch * Math.signum(scrollAcc.y)) }
-                                    while (abs(scrollAcc.x) >= notch) { send(JSONObject().put("t", "click").put("b", if (scrollAcc.x > 0) 6 else 7)); scrollAcc = scrollAcc.copy(x = scrollAcc.x - notch * Math.signum(scrollAcc.x)) }
+                                    // Two fingers scroll the computer, like a laptop trackpad. A tap's jitter doesn't.
+                                    else if (travelled > viewConfiguration.touchSlop) { scrolled = true; if (abs(d.x) > abs(d.y) * 1.5f) scroll(d.x, 0f, notch) else scroll(0f, d.y, notch) }
                                     lastCentroid = c; lastSpan = span
                                 }
                                 ev.changes.forEach { it.consume() }
@@ -348,7 +378,7 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
                             if (!moved && (ch.position - start).getDistance() > viewConfiguration.touchSlop) moved = true
                             if (moved && !longDone) {
                                 if (trackpad) {
-                                    if (holdDrag && !dragging) { send(JSONObject().put("t", "down").put("b", 1).put("x", cursor.x).put("y", cursor.y)); dragging = true }
+                                    if (holdDrag && !dragging && !held) { button(1, true); dragging = true }
                                     // Slow moves are fine, quick ones cover ground.
                                     val speed = 1f + (delta.getDistance() / 14.dp.toPx()).coerceAtMost(1.6f)
                                     val k = speed * region.w / drawW().coerceAtLeast(1f)
@@ -362,11 +392,18 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
                             ch.consume()
                         }
                         when {
+                            // Two fingers tapped: right click. Three: middle click, which pastes the selection or opens a link in a tab.
+                            multi && !scrolled && !pinching && !swiped && travelled < viewConfiguration.touchSlop && System.currentTimeMillis() - t0Wall < 350 -> {
+                                if (!trackpad) cursor = toScreen(start)
+                                click(if (most >= 3) 2 else 3, cursor); buzz()
+                            }
+                            scrolled -> flick(speed.calculateVelocity().y, notch)
                             dragging -> { send(JSONObject().put("t", "move").put("x", cursor.x).put("y", cursor.y)); send(JSONObject().put("t", "up").put("b", 1)) }
                             !moved && !longDone && !multi -> {
                                 val at = if (trackpad) cursor else toScreen(start)
                                 if (!trackpad) cursor = at
-                                click(1, at); lastTap = System.currentTimeMillis(); lastTapAt = start
+                                if (held) { held = false; button(1, false) } else click(1, at)
+                                lastTap = System.currentTimeMillis(); lastTapAt = start
                             }
                         }
                     }
@@ -417,44 +454,138 @@ fun DesktopScreen(fp: String, onBack: () -> Unit) {
                 if (monitor >= 0 && i >= 0 && i != monitor) showMonitor(i)
                 zoomTo(Region(x, y, w, h))
             }, toast = toast)
-            if (showKeys || typing) DesktopKeys(mods, onKey = { key(it) })
+            if (showKeys || typing) DesktopKeys(mods, locked, onKey = { key(it) }, onCombo = { sym, with -> combo(sym, *with) }, onPaste = {
+                val text = context.getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                if (text.isNullOrEmpty()) toast("Nothing is copied on this phone") else send(JSONObject().put("t", "text").put("s", text))
+            })
+            if (trackpad && shownBase != null) MouseButtons(held, onHold = { held = !held; button(1, held); buzz() }, onButton = { b, down -> if (b == 1 && held) { held = false; if (!down) button(1, false) } else button(b, down) },
+                onScroll = { gliding?.cancel(); scroll(0f, it, 40f) }, onFlick = { flick(it, 40f) })
             val p = wonderPalette()
-            Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(p.toolbar)).scrollRow().padding(horizontal = 6.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Chip("Keyboard", typing, { typing = !typing })
-                Chip("Windows", showWindows, { showWindows = !showWindows })
-                val middle = Offset(boxSize.width / 2f, boxSize.height / 2f)
-                ToolbarButton(WonderIcons.ZoomOut, "Zoom out", { zoomAt(zoom / 1.5f, middle) }, enabled = zoom > 1.01f)
-                Text("${(zoom * 100).toInt()}%", color = p.text, fontSize = 12.sp, modifier = Modifier.clickable { zoom = 1f; pan = Offset.Zero })
-                ToolbarButton(WonderIcons.ZoomIn, "Zoom in", {
-                    // Towards the pointer when it is on this screen.
-                    val at = Offset(left() + (cursor.x - region.x) / region.w * drawW(), top() + (cursor.y - region.y) / region.h * drawH())
-                    zoomAt(zoom * 1.5f, if (at.x in 0f..boxSize.width.toFloat() && at.y in 0f..boxSize.height.toFloat()) at else middle)
-                }, enabled = zoom < maxZoom() - .01f)
-                Chip("Keys", showKeys, { showKeys = !showKeys })
+            Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(p.toolbar)).padding(horizontal = 2.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                @Composable fun tool(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, on: Boolean, click: () -> Unit) = Column(
+                    Modifier.weight(1f).clip(RoundedCornerShape(10.dp)).background(if (on) p.accent.copy(alpha = .22f) else Color.Transparent).clickable(onClick = click).padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    androidx.compose.material3.Icon(icon, null, Modifier.size(22.dp), tint = if (on) p.accent else p.text)
+                    Text(label, color = if (on) p.accent else p.text, fontSize = 11.sp, maxLines = 1)
+                }
+                tool(if (trackpad) WonderIcons.Mouse else WonderIcons.TouchApp, if (trackpad) "Trackpad" else "Touch", false) {
+                    if (held) { held = false; button(1, false) }
+                    trackpad = !trackpad; Store.setDesktopTrackpad(context, trackpad)
+                    toast(if (trackpad) "Trackpad: slide anywhere to move the pointer" else "Touch: tap right on what you want to click")
+                }
+                tool(WonderIcons.TextSnippet, "Keyboard", typing) { typing = !typing }
+                tool(WonderIcons.Code, "Keys", showKeys) { showKeys = !showKeys }
+                tool(WonderIcons.Layers, "Windows", showWindows) { showWindows = !showWindows }
+                tool(if (zoom > 1.01f) WonderIcons.ZoomOut else WonderIcons.ZoomIn, if (zoom > 1.01f) "${(zoom * 100).toInt()}%" else "Zoom", zoom > 1.01f) {
+                    if (zoom > 1.01f) { zoom = 1f; pan = Offset.Zero } else {
+                        // To a size where text can be read, around the pointer when it is on this screen.
+                        val at = Offset(left() + (cursor.x - region.x) / region.w * drawW(), top() + (cursor.y - region.y) / region.h * drawH())
+                        zoomAt(max(2f, .9f / fit()), if (at.x in 0f..boxSize.width.toFloat() && at.y in 0f..boxSize.height.toFloat()) at else Offset(boxSize.width / 2f, boxSize.height / 2f)); followPointer()
+                    }
+                }
+                tool(if (full) WonderIcons.Close else WonderIcons.Fullscreen, if (full) "Exit full" else "Full", full) { full = !full }
             }
         }
+    }
+    val stay = remember { movableContentOf { body() } }
+    if (full) Box(Modifier.fillMaxSize().background(Color.Black)) { stay() }
+    else WonderApp(appName = "Ripple", about = "Ripple", title = name,
+        subtitle = if (error != null) "Not connected" else if (shownBase == null) step else rate.ifEmpty { "Remote desktop" },
+        onBack = onBack,
+        actions = {
+            if (mons.size > 1) ToolbarButton(WonderIcons.SwapHoriz, "Show the other screen", {
+                val next = if (monitor + 1 >= mons.size) -1 else monitor + 1
+                showMonitor(next); toast(if (next < 0) "All screens" else mons[next].first)
+            })
+            ToolbarButton(WonderIcons.HelpOutline, "How to use it", { help = true })
+        }) { stay() }
+    if (help) DesktopHelp(trackpad) { help = false; Store.setDesktopHelpSeen(context) }
+}
+
+/** What each gesture does, in the way of working that is on. */
+@Composable
+private fun DesktopHelp(trackpad: Boolean, onDismiss: () -> Unit) {
+    val p = wonderPalette()
+    val rows = if (trackpad) listOf("Slide" to "Moves the pointer", "Tap" to "Click", "Two fingers, tap" to "Right click", "Two fingers, slide" to "Scroll", "Hold, then slide" to "Drag something", "Pinch" to "Zoom in and out",
+        "Three fingers sideways" to "Next workspace", "Left and Right below" to "Mouse buttons you can hold down", "Hold" to "Keeps the left button down until you tap it again")
+    else listOf("Tap" to "Click there", "Hold" to "Right click", "Slide" to "Drag", "Two fingers, slide" to "Scroll, or move around when zoomed in", "Pinch" to "Zoom in and out", "Three fingers sideways" to "Next workspace")
+    WonderDialog(onDismissRequest = onDismiss, title = { Text(if (trackpad) "The screen is a trackpad" else "Touch the computer's screen") }, confirmButton = { WButton("Got it", onDismiss, kind = ButtonKind.Primary) }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            rows.forEach { (a, b) -> Row { Text(a, Modifier.weight(1f).padding(end = 10.dp), color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp); Text(b, Modifier.weight(1.2f), color = p.secondaryText, fontSize = 14.sp) } }
+            Text(if (trackpad) "Rather tap things directly? Switch Trackpad to Touch at the bottom." else "Hard to hit small things? Switch Touch to Trackpad at the bottom.", color = p.secondaryText, fontSize = 13.sp)
+        }
+    })
+}
+
+/** The buttons under a trackpad: left, a strip to scroll on, and right. They are down for as long as a finger is on them. */
+@Composable
+private fun MouseButtons(held: Boolean, onHold: () -> Unit, onButton: (Int, Boolean) -> Unit, onScroll: (Float) -> Unit, onFlick: (Float) -> Unit) {
+    val p = wonderPalette()
+    val press by rememberUpdatedState(onButton); val roll by rememberUpdatedState(onScroll); val fling by rememberUpdatedState(onFlick)
+    @Composable fun RowScope.pad(label: String, b: Int) {
+        var down by remember { mutableStateOf(false) }
+        val on = down || (b == 1 && held)
+        Box(Modifier.weight(1f).height(46.dp).clip(RoundedCornerShape(10.dp)).background(if (on) p.accent.copy(alpha = .35f) else p.field).border(1.dp, if (on) p.accent else p.fieldBorder, RoundedCornerShape(10.dp))
+            .pointerInput(b) {
+                awaitEachGesture {
+                    awaitFirstDown().consume(); down = true; press(b, true)
+                    try { do { val e = awaitPointerEvent(); e.changes.forEach { it.consume() } } while (e.changes.any { it.pressed }) } finally { down = false; press(b, false) }
+                }
+            }, contentAlignment = Alignment.Center) { Text(label, color = p.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold) }
+    }
+    Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(p.toolbar)).padding(horizontal = 6.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        pad("Left", 1)
+        Box(Modifier.width(58.dp).height(46.dp).clip(RoundedCornerShape(10.dp)).background(if (held) p.accent.copy(alpha = .35f) else p.field).border(1.dp, if (held) p.accent else p.fieldBorder, RoundedCornerShape(10.dp)).clickable(onClick = onHold), contentAlignment = Alignment.Center) {
+            Text(if (held) "Let go" else "Hold", color = p.text, fontSize = 13.sp)
+        }
+        Box(Modifier.weight(.8f).height(46.dp).clip(RoundedCornerShape(10.dp)).background(p.field).border(1.dp, p.fieldBorder, RoundedCornerShape(10.dp)).pointerInput(Unit) {
+            awaitEachGesture {
+                val d = awaitFirstDown(); d.consume()
+                val v = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                while (true) {
+                    val c = awaitPointerEvent().changes.firstOrNull { it.id == d.id } ?: break
+                    v.addPosition(c.uptimeMillis, c.position); roll(c.positionChange().y * 1.6f); c.consume()
+                    if (!c.pressed) break
+                }
+                fling(v.calculateVelocity().y * 1.6f)
+            }
+        }, contentAlignment = Alignment.Center) { Row(verticalAlignment = Alignment.CenterVertically) { androidx.compose.material3.Icon(WonderIcons.SwapVert, null, Modifier.size(18.dp), tint = p.secondaryText); Text("Scroll", color = p.secondaryText, fontSize = 13.sp) } }
+        pad("Right", 3)
     }
 }
 
 @Composable
-private fun DesktopKeys(mods: MutableMap<Int, Boolean>, onKey: (Int) -> Unit) {
+private fun DesktopKeys(mods: MutableMap<Int, Boolean>, locked: MutableMap<Int, Boolean>, onKey: (Int) -> Unit, onCombo: (Int, IntArray) -> Unit, onPaste: () -> Unit) {
     val p = wonderPalette()
-    val shape = RoundedCornerShape(7.dp)
-    @Composable fun K(label: String, sym: Int, sticky: Boolean = false) {
-        val on = sticky && mods[sym] == true
+    val view = androidx.compose.ui.platform.LocalView.current
+    val shape = RoundedCornerShape(8.dp)
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Composable fun cap(label: String, on: Boolean = false, stuck: Boolean = false, hold: (() -> Unit)? = null, click: () -> Unit) {
         val bg = if (on) Brush.verticalGradient(listOf(p.accent.lighten(.3f), p.accent)) else if (p.dark) Brush.verticalGradient(listOf(Color(0xFF4A5059), Color(0xFF33373E)))
                  else Brush.verticalGradient(listOf(Color.White, Color(0xFFE4E6EA), Color(0xFFD4D7DC)))
-        Box(Modifier.padding(horizontal = 2.dp, vertical = 3.dp).height(36.dp).widthIn(min = 40.dp).clip(shape).background(bg).border(1.dp, p.fieldBorder, shape)
-            .clickable { if (sticky) mods[sym] = !(mods[sym] ?: false) else onKey(sym) }.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-            Text(label, color = if (on) Color.White else p.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Box(Modifier.padding(horizontal = 2.dp, vertical = 3.dp).height(42.dp).widthIn(min = 44.dp).clip(shape).background(bg).border(if (stuck) 2.dp else 1.dp, if (stuck) p.text else p.fieldBorder, shape)
+            .combinedClickable(onLongClick = hold) { view.tick(); click() }.padding(horizontal = 9.dp), contentAlignment = Alignment.Center) {
+            Text(label, color = if (on) Color.White else p.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         }
     }
-    Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(p.toolbar)).scrollRow().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        K("Esc", Sym.ESC); K("Tab", Sym.TAB)
-        K("Ctrl", Sym.CTRL, sticky = true); K("Alt", Sym.ALT, sticky = true); K("Super", Sym.SUPER, sticky = true); K("Shift", Sym.SHIFT, sticky = true)
-        K("←", Sym.LEFT); K("↑", Sym.UP); K("↓", Sym.DOWN); K("→", Sym.RIGHT)
-        K("⌫", Sym.BACKSPACE); K("Del", Sym.DELETE); K("⏎", Sym.ENTER)
-        K("Home", Sym.HOME); K("End", Sym.END); K("PgUp", Sym.PGUP); K("PgDn", Sym.PGDN)
-        (1..12).forEach { K("F$it", Sym.f(it)) }
+    @Composable fun K(label: String, sym: Int) = cap(label) { onKey(sym) }
+    /** Tap: for the next key. Hold: stays down until tapped. */
+    @Composable fun M(label: String, sym: Int) = cap(label, mods[sym] == true, locked[sym] == true, hold = { mods[sym] = true; locked[sym] = true; view.tick() }) {
+        if (mods[sym] == true) { mods.remove(sym); locked.remove(sym) } else mods[sym] = true
+    }
+    @Composable fun C(label: String, sym: Int, vararg with: Int) = cap(label) { onCombo(sym, with) }
+    Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(p.toolbar))) {
+        Row(Modifier.fillMaxWidth().scrollRow().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            // The Insert and Delete forms work the same in programs, and don't stop what runs in a terminal the way Ctrl+C would.
+            C("Copy", Sym.INSERT, Sym.CTRL); C("Paste", Sym.INSERT, Sym.SHIFT); C("Cut", Sym.DELETE, Sym.SHIFT); cap("Type phone's copy", click = onPaste)
+            C("Undo", 'z'.code, Sym.CTRL); C("Select all", 'a'.code, Sym.CTRL); C("Save", 's'.code, Sym.CTRL); C("Find", 'f'.code, Sym.CTRL); C("New tab", 't'.code, Sym.CTRL); C("Close tab", 'w'.code, Sym.CTRL); C("Switch window", Sym.TAB, Sym.ALT)
+        }
+        Row(Modifier.fillMaxWidth().scrollRow().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            K("Esc", Sym.ESC); K("Tab", Sym.TAB)
+            M("Ctrl", Sym.CTRL); M("Alt", Sym.ALT); M("Super", Sym.SUPER); M("Shift", Sym.SHIFT)
+            K("←", Sym.LEFT); K("↑", Sym.UP); K("↓", Sym.DOWN); K("→", Sym.RIGHT)
+            K("⌫", Sym.BACKSPACE); K("Del", Sym.DELETE); K("⏎", Sym.ENTER)
+            K("Home", Sym.HOME); K("End", Sym.END); K("PgUp", Sym.PGUP); K("PgDn", Sym.PGDN)
+            (1..12).forEach { K("F$it", Sym.f(it)) }
+        }
     }
 }

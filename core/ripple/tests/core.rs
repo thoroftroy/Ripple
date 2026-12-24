@@ -78,7 +78,7 @@ fn spawn(cmd: &str) -> std::sync::Arc<Session> {
     let (tx, _) = tokio::sync::broadcast::channel(16);
     Session::spawn(
         9000 + std::process::id() % 1000,
-        Spawn { name: "t".into(), cwd: None, command: Some(cmd.into()), shell: "/bin/sh".into(), cols: 80, rows: 24, env: vec![] },
+        Spawn { name: "t".into(), cwd: None, command: Some(cmd.into()), shell: "/bin/sh".into(), cols: 80, rows: 24, env: vec![], created: None },
         tx,
     )
     .unwrap()
@@ -114,7 +114,8 @@ async fn foreground_program_named_through_the_shell() {
     // `sh -c "sleep 30; true"` keeps sleep in the shell's process group (like `fish -c claude`);
     // the tab should still say "sleep", not "sh".
     let s = spawn("sleep 30; true");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // A busy computer may take a while to start it.
+    for _ in 0..100 { if s.foreground().0 == "sleep" { break; } tokio::time::sleep(Duration::from_millis(100)).await; }
     assert_eq!(s.foreground().0, "sleep");
     s.kill();
 }
@@ -123,7 +124,7 @@ fn spawn_with_events(cmd: &str) -> (std::sync::Arc<Session>, tokio::sync::broadc
     let (tx, rx) = tokio::sync::broadcast::channel(16);
     let s = Session::spawn(
         9500 + std::process::id() % 400,
-        Spawn { name: "q".into(), cwd: None, command: Some(cmd.into()), shell: "/bin/sh".into(), cols: 80, rows: 24, env: vec![] },
+        Spawn { name: "q".into(), cwd: None, command: Some(cmd.into()), shell: "/bin/sh".into(), cols: 80, rows: 24, env: vec![], created: None },
         tx,
     )
     .unwrap();

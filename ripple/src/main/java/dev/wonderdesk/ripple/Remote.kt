@@ -20,11 +20,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
-data class SessionInfo(val id: Int, val name: String, val program: String, val cwd: String, val title: String, val idleSecs: Long, val attached: Int) {
+data class SessionInfo(val id: Int, val name: String, val program: String, val cwd: String, val title: String, val idleSecs: Long, val attached: Int, val created: Long = 0L) {
     companion object {
         fun from(o: JSONObject) = SessionInfo(
             o.optInt("id"), o.optString("name"), o.optString("program"), o.optString("cwd"), o.optString("title"),
-            o.optLong("idle_secs"), o.optInt("receivers")
+            o.optLong("idle_secs"), o.optInt("receivers"), o.optLong("created")
         )
     }
 }
@@ -33,6 +33,7 @@ sealed class LinkState {
     data object Idle : LinkState()
     data class Connecting(val step: String, val attempt: Int) : LinkState()
     data class Connected(val via: String) : LinkState()
+    /** [retryAt] 0: it is known to be asleep or off, so nothing is tried until it says it is back or someone asks. */
     data class Offline(val message: String, val retryAt: Long) : LinkState()
 }
 
@@ -55,7 +56,15 @@ object Ripple {
         fingerprint = Native.init(dir.absolutePath, android.os.Build.MODEL ?: "Phone")
         ready = true
         watchNetwork()
+        app.registerComponentCallbacks(object : android.content.ComponentCallbacks2 {
+            override fun onConfigurationChanged(c: android.content.res.Configuration) {}
+            @Deprecated("Deprecated in Java") override fun onLowMemory() { main.post { TerminalMemory.check(true) } }
+            override fun onTrimMemory(level: Int) { if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) main.post { TerminalMemory.check(true) } }
+        })
     }
+
+    /** Every terminal this phone has open, on all computers. Main thread. */
+    fun openTerminals(): List<RemoteTerminal> = synchronized(this) { links.values.toList() }.flatMap { it.terminals.values.toList() }
 
     /** Notices the phone switching networks for as long as Ripple's process runs. (Only the background service did this before, so
      *  leaving Wi-Fi with Ripple on screen froze it until the old connection timed out.) */
@@ -99,7 +108,7 @@ object Ripple {
     }
 
     /** The screen came on: computers that could not be reached try again now instead of at their next (slow) retry. */
-    fun retryWaiting() { synchronized(this) { links.values.toList() }.forEach { it.retrySoon() } }
+    fun retryWaiting() { synchronized(this) { links.values.toList() }.forEach { it.lookSoon() } }
 
     /** The phone switched networks: drop paths that can't follow and reconnect at once. */
     fun networkChanged() {
@@ -122,12 +131,36 @@ class Link(var computer: Computer) {
     /** Sessions you ended or closed. The computer may keep listing a finished session for a while; these are hidden from the tabs. */
     val dismissed = MutableStateFlow<Set<Int>>(emptySet())
 
-    /** Ends (if it is still running) and closes a session's tab. Safe to call for a session that has already finished. */
+    /** Ends (if it is still running) and closes a session's tab. Safe to call for a session that has already finished. It is written down
+     *  until the computer has confirmed it: ending one while the connection was down used to be forgotten, and the session came back. */
     fun dismiss(id: Int) {
+        val made = sessions.value.firstOrNull { it.id == id }?.created ?: 0L
+        synchronized(this) { Store.setEndings(Ripple.app, computer.fp, Store.endings(Ripple.app, computer.fp) + (id to made)) }
         dismissed.value = dismissed.value + id
         closeTerminal(id)
-        scope.launch { runCatching { request(JSONObject().put("op", "kill").put("id", id)) } }
+        scope.launch { sendEndings() }
     }
+
+    private fun sendEndings() {
+        val h = handle
+        if (h == 0L) return
+        for ((id, made) in Store.endings(Ripple.app, computer.fp)) {
+            // An answer means it is dealt with, also "it has already ended". No answer: again at the next connection.
+            val answered = runCatching { JSONObject(Native.request(h, JSONObject().put("op", "kill").put("id", id).apply { if (made > 0) put("created", made) }.toString())) }.isSuccess
+            if (answered) synchronized(this) { Store.setEndings(Ripple.app, computer.fp, Store.endings(Ripple.app, computer.fp) - id) }
+        }
+    }
+
+    /** Takes in the computer's list. A number ended here stays hidden, unless it now belongs to a session made later. */
+    private fun take(list: List<SessionInfo>) {
+        val waiting = synchronized(this) { Store.endings(Ripple.app, computer.fp) }
+        val reused = list.filter { s -> madeWhenEnded[s.id]?.let { it > 0 && s.created > 0 && it != s.created } == true || waiting[s.id]?.let { it > 0 && s.created > 0 && it != s.created } == true }.map { it.id }.toSet()
+        dismissed.value.forEach { id -> if (!madeWhenEnded.containsKey(id)) sessions.value.firstOrNull { it.id == id }?.let { madeWhenEnded[id] = it.created } }
+        dismissed.value = (dismissed.value + waiting.keys).filter { d -> d !in reused && list.any { it.id == d } }.toSet()
+        madeWhenEnded.keys.retainAll(dismissed.value)
+        sessions.value = list
+    }
+    private val madeWhenEnded = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
     /** Hides a session the phone believes has ended, without asking the computer to close anything. If the computer still
      *  lists it as running (it was only out of reach for a moment, or was being restored after a restart), it comes back
@@ -158,7 +191,9 @@ class Link(var computer: Computer) {
     private var watchStream = 0L
     var events: ((JSONObject) -> Unit)? = null
 
+    /** Someone (or an app) needs this computer now. */
     fun start() {
+        if (job?.isActive == true && handle == 0L) wake.trySend(Unit)
         if (!wanted) { wanted = true; Ripple.changed() }
         if (job?.isActive == true) return
         job = scope.launch { loop() }
@@ -181,8 +216,10 @@ class Link(var computer: Computer) {
             // Closing makes the watch loop return, which reconnects straight away.
             userReconnect = true
             scope.launch { runCatching { Native.close(h) } }
-        } else wake.trySend(Unit)
+        } else { asked = true; state.value = LinkState.Connecting("Looking for ${computer.name}…", 1); wake.trySend(Unit) }
     }
+    /** Someone tapped Try now: show the search. Otherwise a computer that said it is asleep or off is looked for without a word. */
+    @Volatile private var asked = false
 
     /** How many packets have arrived on a connection. Still growing means it is alive, however slow. */
     private fun heard(h: Long) = runCatching { JSONObject(Native.connInfo(h)).optLong("rx") }.getOrDefault(0L)
@@ -204,13 +241,60 @@ class Link(var computer: Computer) {
     /** Cuts a retry wait short. Leaves a live connection alone. */
     fun retrySoon() { if (wanted && handle == 0L) wake.trySend(Unit) }
 
+    /** The same, but a computer that is known to be asleep or off is only asked after on the relay, not searched for. */
+    fun lookSoon() { if (wanted && handle == 0L) { if (Store.gone(Ripple.app, computer.fp)?.let { it.why != "restart" } == true) look.trySend(Unit) else wake.trySend(Unit) } }
+    private val look = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+    /** Reads what the computer left on its relay: that it went to sleep or was shut down, or that it is back. True when it is back. */
+    private fun readNews(): Boolean {
+        if (!computer.hasDoorbell) return false
+        val seen = Store.seenAt(Ripple.app, computer.fp); val known = Store.gone(Ripple.app, computer.fp)
+        val v = runCatching { JSONObject(Native.news(computer.json.toString(), maxOf(0L, (known?.at ?: seen) / 1000 - 120))) }.getOrNull() ?: return false
+        val at = v.optLong("ts") * 1000
+        if (v.optString("t") == "bye") { if (at > seen - 120_000) Store.setGone(Ripple.app, computer.fp, Store.Gone(v.optString("why"), at, false)); return false }
+        if (known != null && at >= known.at) { Store.setGone(Ripple.app, computer.fp, null); return true }
+        return false
+    }
+
+    /** Waits while the computer is known to be asleep or off, until it says it is back or someone wants it now. Searching for it all the
+     *  while only cost battery, and "trying to reach" was never true. Returns false when waiting makes no sense. */
+    private suspend fun rest(): Boolean {
+        val g = Store.gone(Ripple.app, computer.fp) ?: return false
+        if (g.why == "restart" && System.currentTimeMillis() - g.at < 10 * 60_000L || !computer.hasDoorbell) return false
+        state.value = LinkState.Offline(lastError, 0L)
+        var since = System.currentTimeMillis()
+        while (wanted) {
+            if (!Ripple.onScreen && outOfUse()) { retire(); return true }
+            val pause = if (Ripple.onScreen || LinkProvider.inUse()) 15_000L else if (screenOn()) 10 * 60_000L else 60 * 60_000L
+            val asked = kotlinx.coroutines.withTimeoutOrNull(pause) { kotlinx.coroutines.selects.select<Boolean> { wake.onReceive { true }; look.onReceive { false } } }
+            if (asked == true) return true
+            if (Store.gone(Ripple.app, computer.fp) == null || readNews()) return true
+            // Its note may have been lost: look for it now and then all the same.
+            if (System.currentTimeMillis() - since > 60 * 60_000L && screenOn()) { since = System.currentTimeMillis(); return true }
+            state.value = LinkState.Offline(lastError, 0L)
+        }
+        return true
+    }
+
+    /** Not reached for a day (or ever): nothing keeps looking for it in the background any more. Opening it in Ripple tries again. */
+    private fun outOfUse() = System.currentTimeMillis() - maxOf(Store.seenAt(Ripple.app, computer.fp), openedAt) > 24 * 3600_000L
+    @Volatile var openedAt = 0L
+
+    private fun retire() {
+        wanted = false; state.value = LinkState.Idle
+        lostAt = 0; toldLost = false; runCatching { Notifier.clearLost(Ripple.app, this) }
+        Ripple.changed()
+    }
+
     private suspend fun loop() {
         var attempt = 0
-        while (scope.isActive && wanted) {
+        while (kotlinx.coroutines.currentCoroutineContext().isActive && wanted) {
             attempt++
-            state.value = LinkState.Connecting("Starting…", attempt)
+            val quiet = !asked && Store.gone(Ripple.app, computer.fp).let { it != null && it.why != "restart" }
+            asked = false
+            state.value = if (quiet) LinkState.Offline(lastError, 0L) else LinkState.Connecting("Starting…", attempt)
             val h = try {
-                Native.connect(computer.json.toString()) { s -> state.value = LinkState.Connecting(s, attempt) }
+                Native.connect(computer.json.toString()) { s -> if (!quiet || asked) state.value = LinkState.Connecting(s, attempt) }
             } catch (e: RuntimeException) {
                 // Each try searches the local network, punches through routers and rings the doorbell, so a computer that stays
                 // unreachable is tried less and less often: half a minute at first, then a few minutes, then every fifteen
@@ -220,9 +304,14 @@ class Link(var computer: Computer) {
                 val cap = when { Ripple.onScreen || LinkProvider.inUse() -> if (attempt <= 10) 20 else 60; attempt <= 3 -> if (screen) 30 else 300; attempt <= 8 -> if (screen) 120 else 600; else -> if (screen) 900 else 1800 }
                 val wait = minOf(cap, 2 shl minOf(attempt, 8)).toLong()
                 lastError = e.message ?: ""
+                if (!wanted) break
+                if (!Presence.phoneOffline()) runCatching { readNews() }
+                if (!Ripple.onScreen && !LinkProvider.inUse() && outOfUse()) { retire(); break }
                 state.value = LinkState.Offline(e.message ?: "Couldn't connect", System.currentTimeMillis() + wait * 1000)
                 // A connection that was working dropped and can't be got back: tell the person (once per drop) if they're not looking at Ripple.
-                if (lostAt > 0 && !toldLost && !Ripple.onScreen) { toldLost = true; runCatching { Notifier.lost(Ripple.app, this@Link) } }
+                // Not when it said itself why it left (the ongoing notification has that), nor while the phone itself has no network.
+                if (lostAt > 0 && !toldLost && !Ripple.onScreen && !Presence.phoneOffline() && Store.gone(Ripple.app, computer.fp) == null) { toldLost = true; runCatching { Notifier.lost(Ripple.app, this@Link) } }
+                if (rest()) { attempt = 0; continue }
                 if (kotlinx.coroutines.withTimeoutOrNull(wait * 1000) { wake.receive() } != null) attempt = 0
                 continue
             }
@@ -232,8 +321,10 @@ class Link(var computer: Computer) {
             if (toldLost) { toldLost = false; runCatching { Notifier.clearLost(Ripple.app, this@Link) } }
             val via = runCatching { JSONObject(Native.connInfo(h)).optString("via") }.getOrDefault("")
             state.value = LinkState.Connected(via)
-            Store.setSeenAt(Ripple.app, computer.fp, System.currentTimeMillis()); Store.setSleptAt(Ripple.app, computer.fp, 0L)
+            Store.setSeenAt(Ripple.app, computer.fp, System.currentTimeMillis()); Store.setGone(Ripple.app, computer.fp, null)
+            sendEndings()
             refreshInfo(h)
+            runCatching { Outbox.flush(Ripple.app, computer.fp) }
             runCatching { FolderSync.connected(Ripple.app, computer.fp) }
             // Notes written while the computer was out of reach go out now.
             scope.launch { runCatching { NoteLinks.syncAll(Ripple.app, computer.fp) } }
@@ -246,7 +337,14 @@ class Link(var computer: Computer) {
             if (wanted) {
                 if (!userReconnect) lostAt = System.currentTimeMillis()
                 userReconnect = false
-                state.value = LinkState.Connecting("Connection lost. Reconnecting…", 1)
+                // It said goodbye before it left: nothing to search for until it is back.
+                val left = Store.gone(Ripple.app, computer.fp)
+                if (left != null && left.why != "restart") {
+                    if (rest()) continue
+                }
+                state.value = LinkState.Connecting(if (Store.gone(Ripple.app, computer.fp)?.why == "restart") "${computer.name} is restarting…" else "Connection lost. Reconnecting…", 1)
+                // It takes a few seconds to go down after saying so. Connecting again in that moment works, and made Ripple forget the goodbye.
+                if (left != null && System.currentTimeMillis() - left.at < 15_000L) kotlinx.coroutines.withTimeoutOrNull(12_000L) { wake.receive() }
             }
             delay(400)
         }
@@ -262,7 +360,7 @@ class Link(var computer: Computer) {
                 if (renamed) Ripple.changed()
                 Store.saveComputer(Ripple.app, computer)
             }
-            r.optJSONArray("sessions")?.let { sessions.value = parse(it) }
+            r.optJSONArray("sessions")?.let { take(parse(it)) }
         }
         // Let the computer's window match this phone's Wonderdesk look.
         runCatching {
@@ -276,17 +374,23 @@ class Link(var computer: Computer) {
     private fun watch(h: Long) {
         val s = try { Native.open(h, JSONObject().put("op", "watch").toString()) } catch (e: RuntimeException) { return }
         watchStream = s
-        runCatching { JSONObject(Native.streamReply(s)).optJSONArray("sessions")?.let { sessions.value = parse(it) } }
+        runCatching { JSONObject(Native.streamReply(s)).optJSONArray("sessions")?.let { take(parse(it)) } }
         while (wanted) {
             val f = Native.read(s) ?: break
             if (f.isEmpty() || f[0] != Native.KIND_JSON) continue
             val ev = runCatching { JSONObject(String(f, 1, f.size - 1)) }.getOrNull() ?: continue
             when (ev.optString("event")) {
                 "sessions" -> ev.optJSONArray("sessions")?.let {
-                    sessions.value = parse(it); dismissed.value = dismissed.value.filter { d -> sessions.value.any { it.id == d } }.toSet()
+                    take(parse(it))
                     // A terminal marked ended whose session is listed again (the computer finished restoring it): start it afresh.
                     val live = sessions.value.map { s -> s.id }.toSet()
                     Ripple.main.post { terminals.filterValues { t -> t.isEnded && t.sessionId in live }.keys.forEach { id -> closeTerminal(id) } }
+                }
+                "going" -> {
+                    // The computer is going to sleep, shutting down or restarting, and says so while it still can.
+                    Store.setGone(Ripple.app, computer.fp, Store.Gone(ev.optString("why"), System.currentTimeMillis(), false))
+                    if (!Ripple.onScreen && lostAt == 0L) lostAt = System.currentTimeMillis()
+                    break
                 }
                 "clip" -> if (ev.optString("from") != "phone") ClipSync.fromComputer(Ripple.app, ev.optString("text"))
                 "ended" -> {
@@ -318,7 +422,7 @@ class Link(var computer: Computer) {
 
     /** Opens (or returns) the terminal for a session. Main thread. */
     fun terminal(id: Int, name: String, client: TerminalSessionClient): RemoteTerminal {
-        terminals[id]?.let { it.client.target = client; return it }
+        terminals[id]?.let { it.client.target = client; it.shownAt = android.os.SystemClock.elapsedRealtime(); return it }
         val t = RemoteTerminal(this, id, name, ProxyClient(client))
         terminals[id] = t
         if (handle != 0L) t.attach(handle)
@@ -326,7 +430,7 @@ class Link(var computer: Computer) {
     }
 
     fun closeTerminal(id: Int) {
-        terminals.remove(id)?.detachStream()
+        terminals.remove(id)?.discard()
     }
 
     /** Ripple left the screen: stop every terminal stream (they pick up where they were when it comes back). Main thread. */
@@ -338,7 +442,7 @@ class Link(var computer: Computer) {
 
 /** Forwards to whichever screen currently shows the terminal. */
 class ProxyClient(var target: TerminalSessionClient) : TerminalSessionClient by DelegateHolder.dummy {
-    override fun onTextChanged(changedSession: TerminalSession) = target.onTextChanged(changedSession)
+    override fun onTextChanged(changedSession: TerminalSession) { target.onTextChanged(changedSession); TerminalMemory.check() }
     override fun onTitleChanged(changedSession: TerminalSession) = target.onTitleChanged(changedSession)
     override fun onSessionFinished(finishedSession: TerminalSession) = target.onSessionFinished(finishedSession)
     override fun onCopyTextToClipboard(session: TerminalSession, text: String?) = target.onCopyTextToClipboard(session, text)
@@ -372,6 +476,37 @@ object DelegateHolder {
 }
 
 private val Watchdog = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "ripple-watchdog").apply { isDaemon = true } }
+
+/**
+ * Keeps the history of all open terminals together within a third of the memory Android gives the app. Over that, the terminals looked at
+ * longest ago forget their oldest lines first (the computer still has them). Without it, many long terminals together could crash Ripple.
+ */
+object TerminalMemory {
+    private const val KEEP = 300
+    private var last = 0L
+    private var busy = false
+
+    /** Called on every output; looks at most once every two seconds. Main thread. */
+    fun check(now: Boolean = false) {
+        val t = android.os.SystemClock.elapsedRealtime()
+        if (busy || (!now && t - last < 2_000)) return
+        last = t; busy = true
+        try { trim(Ripple.openTerminals(), if (now) Runtime.getRuntime().maxMemory() / 12 else Runtime.getRuntime().maxMemory() / 3) } finally { busy = false }
+    }
+
+    private fun trim(all: List<RemoteTerminal>, budget: Long) {
+        var total = all.sumOf { it.session.memoryUse() }
+        for (r in all.sortedBy { it.shownAt }) {
+            if (total <= budget) return
+            val use = r.session.memoryUse(); if (use == 0L) continue
+            val lines = r.session.emulator?.mainScreen?.activeTranscriptRows ?: continue
+            // Only as much as needed, and a bit more so it isn't needed again straight away.
+            val keep = (lines * (1.0 - (total - budget * 9 / 10).toDouble() / use)).toInt().coerceAtLeast(KEEP)
+            r.session.trimHistory(keep)
+            total -= use - r.session.memoryUse()
+        }
+    }
+}
 
 /** One session on the computer, shown in a terminal on the phone. */
 class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val client: ProxyClient) {
@@ -527,6 +662,17 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
         if (s != 0L) postSend { runCatching { Native.writeJson(s, "{\"detach\":true}"); Native.closeStream(s) } }
     }
 
+    /** When its screen was last opened: the terminals looked at longest ago give up old lines first (see [TerminalMemory]). */
+    @Volatile var shownAt = android.os.SystemClock.elapsedRealtime()
+
+    /** Closed on this phone for good: lets everything go, including its threads. */
+    fun discard() {
+        detachStream()
+        isEnded = true
+        runCatching { sender.shutdown() }
+        session.discard()
+    }
+
     fun ended(code: Int) {
         if (isEnded) return
         isEnded = true
@@ -545,6 +691,9 @@ class RemoteTerminal(val link: Link, val sessionId: Int, var name: String, val c
 /** Why a computer can't be reached, in plain words: asleep (we put it there), or off, asleep or away from the network. */
 object Presence {
     private fun ago(ms: Long): String { val m = ms / 60_000; return when { m < 1 -> "a moment ago"; m < 60 -> "$m min ago"; m < 48 * 60 -> "${m / 60} h ago"; else -> "${m / 1440} days ago" } }
+    /** "at 10:32" today, "on 20 Dec at 10:32" earlier. */
+    private fun moment(t: Long, words: Boolean = true) = if (android.text.format.DateUtils.isToday(t)) (if (words) "at " else "") + clock(t)
+        else (if (words) "on " else "") + java.text.SimpleDateFormat("d MMM", java.util.Locale.getDefault()).format(java.util.Date(t)) + (if (words) " at " else ", ") + clock(t)
     private fun clock(t: Long) = android.text.format.DateFormat.getTimeFormat(Ripple.app).format(java.util.Date(t))
 
     /** True when the phone itself has no working internet or local network. */
@@ -556,14 +705,15 @@ object Presence {
 
     /** Headline and detail for an offline computer: the most likely reason first. [error] is the last attempt's message, [lostAt] when a working connection dropped. */
     fun explain(c: Computer, error: String = "", lostAt: Long = 0L): Pair<String, String> {
-        val slept = Store.sleptAt(Ripple.app, c.fp); val seen = Store.seenAt(Ripple.app, c.fp); val now = System.currentTimeMillis()
-        val off = Store.poweredOffAt(Ripple.app, c.fp)
+        val seen = Store.seenAt(Ripple.app, c.fp); val now = System.currentTimeMillis()
+        val g = Store.gone(Ripple.app, c.fp); val here = if (g?.byPhone == true) " from this phone" else ""
         return when {
             phoneOffline() -> "This phone is offline" to "Ripple can't reach ${c.name} until the phone has Wi-Fi or mobile data again. It reconnects by itself."
             // It heard us and answered, so it is certainly on: don't send the person to check its power button.
             error.contains("is on and answered", true) -> "${c.name} is on, but this network blocks the way" to "It answered, but no direct connection could be made between its network and the one this phone is on. Switching between Wi-Fi and mobile data usually helps."
-            off > 0 && now - off < 24 * 3600_000L -> "${c.name} was shut down" to "Shut down from this phone at ${clock(off)}. Press its power button to turn it on."
-            slept > 0 && now - slept < 24 * 3600_000L -> "${c.name} is asleep" to "Put to sleep from this phone at ${clock(slept)}. Tap Wake while you are on the same network, or press its power button."
+            g?.why == "shutdown" -> "${c.name} is off" to "It was shut down$here ${moment(g.at)}. Turn it on with its power button; this phone connects when it is back."
+            g?.why == "sleep" -> "${c.name} is asleep" to "It went to sleep$here ${moment(g.at)}. Tap Wake, or press a key on it; this phone connects when it is back."
+            g?.why == "restart" && now - g.at < 10 * 60_000L -> "${c.name} is restarting" to "It started restarting$here ${moment(g.at)}. This phone reconnects as soon as it is back."
             error.contains("doorbell relay", true) -> "Can't reach the relay" to "This phone is online, but the relay that finds ${c.name} away from home didn't answer. On the same Wi-Fi it still connects directly."
             lostAt > 0 -> "Lost the connection to ${c.name}" to "It dropped at ${clock(lostAt)}. ${c.name} may have gone to sleep, lost its network, or restarted Ripple."
             error.contains("Is Ripple running there", true) -> "${c.name} didn't answer" to "Nothing answered on your network. It may be asleep or off, or Ripple isn't running on it."
@@ -572,9 +722,9 @@ object Presence {
         }
     }
     fun short(c: Computer): String {
-        val slept = Store.sleptAt(Ripple.app, c.fp); val seen = Store.seenAt(Ripple.app, c.fp); val now = System.currentTimeMillis()
+        val g = Store.gone(Ripple.app, c.fp); val seen = Store.seenAt(Ripple.app, c.fp); val now = System.currentTimeMillis()
         if (phoneOffline()) return "This phone is offline"
-        return if (slept > 0 && now - slept < 24 * 3600_000L) "Asleep since ${clock(slept)}" else if (seen > 0) "Not reachable · last seen ${ago(now - seen)}" else "Not reachable"
+        return if (g?.why == "sleep") "Asleep since ${moment(g.at, false)}" else if (g?.why == "shutdown") "Shut down ${moment(g.at)}" else if (g?.why == "restart" && now - g.at < 10 * 60_000L) "Restarting" else if (seen > 0) "Not reachable · last seen ${ago(now - seen)}" else "Not reachable"
     }
 }
 

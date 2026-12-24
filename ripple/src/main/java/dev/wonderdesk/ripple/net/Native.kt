@@ -22,6 +22,8 @@ object Native {
     @JvmStatic external fun giveUp()
     /** Leaves a wake message on the computer's doorbell relay; "" when sent, otherwise why not. */
     @JvmStatic external fun wake(info: String): String
+    /** What the computer last said about itself on its relay since [since] (unix seconds): {"t": "bye", "why", "ts"} or {"t": "up", "ts"}; "" for nothing, "?" when the relay didn't answer. */
+    @JvmStatic external fun news(info: String, since: Long): String
     @JvmStatic external fun connInfo(h: Long): String
     @JvmStatic external fun isAlive(h: Long): Boolean
     @JvmStatic external fun request(h: Long, json: String): String

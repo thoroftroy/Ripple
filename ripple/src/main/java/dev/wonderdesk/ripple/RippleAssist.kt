@@ -44,7 +44,11 @@ object RippleAssist {
         if (!screenOn()) return
         lastRefresh = now
         runCatching {
-            Store.computers(c).forEach { comp -> card(c, comp) }
+            // Only computers in use: one that hasn't been on for days has nothing to say, and nothing here should nag about it.
+            Store.computers(c).forEach { comp ->
+                val l = Ripple.link(comp.fp); val recent = now - Store.seenAt(c, comp.fp) < 24 * 3600_000L
+                if (l?.wanted == true || recent) card(c, comp) else WonderAssist.clear(c, KEY, "computer-${comp.fp}")
+            }
             startPoller(c)
         }
     }
@@ -107,8 +111,8 @@ class AssistActionReceiver : BroadcastReceiver() {
             try {
                 when (i.action) {
                     RippleAssist.WAKE -> Wake.send(comp)
-                    RippleAssist.CONNECT -> { link?.start(); RippleService.start(c) }
-                    RippleAssist.DISCONNECT -> { link?.stop(); RippleService.stop(c) }
+                    RippleAssist.CONNECT -> { link?.openedAt = System.currentTimeMillis(); link?.start(); RippleService.start(c) }
+                    RippleAssist.DISCONNECT -> { link?.stop(); if (Ripple.active().isEmpty()) RippleService.stop(c) }
                     RippleAssist.LOCK -> link?.ask(JSONObject().put("op", "power").put("action", "lock"))
                     RippleAssist.SLEEP -> link?.ask(SleepChoice.request(c, fp))?.let { r -> if (r.isSuccess) SleepChoice.slept(c, fp, SleepChoice.every(c, fp)) }
                     RippleAssist.SESSION -> link?.request(JSONObject().put("op", "new").put("cwd", comp.home.ifBlank { "~" }).put("cols", 80).put("rows", 30))

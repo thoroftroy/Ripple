@@ -175,6 +175,25 @@ public final class TerminalSession extends TerminalOutput {
         while ((n = mProcessToTerminalIOQueue.read(buffer, false)) > 0) mEmulator.append(buffer, n);
     }
 
+    /** Ripple: this terminal won't be used again. Ends its writer thread, which otherwise waits forever and keeps all its lines in memory. */
+    public void discard() {
+        mTerminalToProcessIOQueue.close();
+        mProcessToTerminalIOQueue.close();
+        mMainThreadHandler.removeCallbacksAndMessages(null);
+    }
+
+    /** Ripple: roughly how much memory the lines take. Main thread. */
+    public long memoryUse() {
+        return mEmulator == null ? 0 : mEmulator.getMainScreen().memoryUse();
+    }
+
+    /** Ripple: forgets the oldest lines, keeping at most [rows] above the screen. Main thread. */
+    public void trimHistory(int rows) {
+        if (mEmulator == null || mEmulator.getMainScreen().getActiveTranscriptRows() <= rows) return;
+        mEmulator.getMainScreen().trimTranscript(rows);
+        notifyScreenUpdate();
+    }
+
     /** The remote program ended (or the connection closed for good). */
     public void remoteFinished(int exitCode) {
         mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, exitCode));

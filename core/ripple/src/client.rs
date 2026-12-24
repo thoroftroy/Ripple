@@ -370,6 +370,15 @@ pub async fn connect(id: &Identity, info: &ComputerInfo, extra: &[String], mut s
     }
 }
 
+/// The last thing the computer itself left on the relay about being there: {"t": "bye", "why": "sleep" | "shutdown" | "restart", "ts"} or
+/// {"t": "up", "ts"}. None when it said nothing since `since` (the relay keeps notes for about twelve hours). Blocking.
+pub fn news(info: &ComputerInfo, since: u64) -> Result<Option<Value>> {
+    let Some(bell) = &info.doorbell else { return Ok(None) };
+    let from = info.fp.as_str();
+    let msgs = bell.poll(since.max(crate::util::now_secs().saturating_sub(12 * 3600)))?;
+    Ok(msgs.into_iter().filter(|m| (m["t"] == "bye" || m["t"] == "up") && m["from"] == from).max_by_key(|m| m["ts"].as_u64().unwrap_or(0)))
+}
+
 /// Rings the doorbell with our addresses, then races connections while the computer opens a path.
 /// `pair_code` lets a not-yet-paired phone (that scanned the QR code) ring too.
 #[allow(clippy::too_many_arguments)]

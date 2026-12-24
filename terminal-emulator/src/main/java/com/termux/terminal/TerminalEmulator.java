@@ -519,6 +519,11 @@ public final class TerminalEmulator {
 
 
 
+    /** Ripple: the screen with the history, also while a full-screen program shows its own. */
+    public TerminalBuffer getMainScreen() {
+        return mMainBuffer;
+    }
+
     public TerminalBuffer getScreen() {
         return mScreen;
     }

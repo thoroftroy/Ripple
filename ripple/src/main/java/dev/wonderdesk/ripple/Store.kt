@@ -64,17 +64,34 @@ object Store {
     fun setAutoSuggestions(c: Context, v: Boolean) = prefs(c).edit().putBoolean("auto_suggestions", v).apply()
     fun extraKeys(c: Context) = prefs(c).getBoolean("extra_keys", true)
     fun setExtraKeys(c: Context, v: Boolean) = prefs(c).edit().putBoolean("extra_keys", v).apply()
-    fun desktopTrackpad(c: Context) = prefs(c).getBoolean("desktop_trackpad", false)
+    /** What the Monitor's "Keep it going" says, and how often at most. */
+    fun keepWords(c: Context): String? = prefs(c).getString("keep_words", null)?.takeIf { it.isNotBlank() }
+    fun keepTimes(c: Context) = prefs(c).getInt("keep_times", 20)
+    fun setKeep(c: Context, words: String, times: Int) = prefs(c).edit().putString("keep_words", words.trim()).putInt("keep_times", times).apply()
+    fun desktopHelpSeen(c: Context) = prefs(c).getBoolean("desktop_help_seen", false)
+    fun setDesktopHelpSeen(c: Context) = prefs(c).edit().putBoolean("desktop_help_seen", true).apply()
+    fun desktopTrackpad(c: Context) = prefs(c).getBoolean("desktop_trackpad", true)
     fun setDesktopTrackpad(c: Context, v: Boolean) = prefs(c).edit().putBoolean("desktop_trackpad", v).apply()
     fun clipSync(c: Context) = prefs(c).getBoolean("clip_sync", true)
     fun setClipSync(c: Context, v: Boolean) = prefs(c).edit().putBoolean("clip_sync", v).apply()
     fun showFiles(c: Context) = prefs(c).getBoolean("show_files", true)
     fun setShowFiles(c: Context, v: Boolean) = prefs(c).edit().putBoolean("show_files", v).apply()
     /** When this phone last put a computer to sleep, and when a computer was last reachable. Used to say why it is offline. */
-    fun sleptAt(c: Context, fp: String) = prefs(c).getLong("slept_$fp", 0L)
-    fun setSleptAt(c: Context, fp: String, t: Long) = prefs(c).edit().putLong("slept_$fp", t).apply()
-    fun poweredOffAt(c: Context, fp: String) = prefs(c).getLong("off_$fp", 0L)
-    fun setPoweredOffAt(c: Context, fp: String, t: Long) = prefs(c).edit().putLong("off_$fp", t).apply()
+    fun sleptAt(c: Context, fp: String) = gone(c, fp)?.takeIf { it.why == "sleep" }?.at ?: 0L
+    fun setSleptAt(c: Context, fp: String, t: Long) = setGone(c, fp, if (t > 0) Gone("sleep", t, true) else null)
+    fun setPoweredOffAt(c: Context, fp: String, t: Long) = setGone(c, fp, if (t > 0) Gone("shutdown", t, true) else null)
+    /** Why and when a computer went away, as far as is known: [why] is "sleep", "shutdown" or "restart"; [byPhone] when this phone asked for it. */
+    data class Gone(val why: String, val at: Long, val byPhone: Boolean)
+    fun gone(c: Context, fp: String): Gone? = prefs(c).getString("gone_$fp", null)?.split('|')?.let { p -> Gone(p[0], p.getOrNull(1)?.toLongOrNull() ?: return null, p.getOrNull(2) == "phone") }
+    fun setGone(c: Context, fp: String, g: Gone?) {
+        val old = gone(c, fp)
+        // The computer says it is going right after this phone asked it to: it is still this phone's doing.
+        val mine = g != null && (g.byPhone || (old != null && old.byPhone && old.why == g.why && Math.abs(g.at - old.at) < 5 * 60_000L))
+        prefs(c).edit().apply { if (g == null) remove("gone_$fp") else putString("gone_$fp", "${g.why}|${g.at}|${if (mine) "phone" else ""}") }.apply()
+    }
+    /** Sessions ended here that the computer hasn't been told about yet: number to when it was made (0: not known). */
+    fun endings(c: Context, fp: String): Map<Int, Long> = prefs(c).getString("endings_$fp", "").orEmpty().split(',').mapNotNull { e -> e.split(':').let { (it[0].toIntOrNull() ?: return@mapNotNull null) to (it.getOrNull(1)?.toLongOrNull() ?: 0L) } }.toMap()
+    fun setEndings(c: Context, fp: String, m: Map<Int, Long>) = prefs(c).edit().putString("endings_$fp", m.entries.joinToString(",") { "${it.key}:${it.value}" }).apply()
     fun seenAt(c: Context, fp: String) = prefs(c).getLong("seen_$fp", 0L)
     fun setSeenAt(c: Context, fp: String, t: Long) = prefs(c).edit().putLong("seen_$fp", t).apply()
     /** Which computer and folder the Launcher's quick Ripple note goes to. Empty: the first computer, its Notes folder. */

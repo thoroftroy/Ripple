@@ -59,6 +59,9 @@ struct Inner {
     reactive_until: std::time::Instant,
     /// A command was entered (or the session was started with one) since the last "finished" alert.
     entered: bool,
+    /// When a person last pressed a key here, and last did anything at all (also scrolling or moving the mouse), on any window or phone.
+    last_key: Option<std::time::Instant>,
+    last_touch: Option<std::time::Instant>,
 }
 
 /// What an attached window or phone receives, in order.
@@ -135,6 +138,50 @@ pub fn automatic(mut d: &[u8]) -> bool {
     true
 }
 
+/// True if this is only the mouse (moving, clicking, scrolling): reports a program asked for, sent as ESC [ < ... M or m, or ESC [ M and three bytes.
+fn only_mouse(mut d: &[u8]) -> bool {
+    if d.is_empty() { return false; }
+    while !d.is_empty() {
+        let n = match d {
+            [0x1b, b'[', b'<', rest @ ..] => match rest.iter().position(|b| matches!(b, b'M' | b'm')) {
+                Some(p) if rest[..p].iter().all(|b| b.is_ascii_digit() || *b == b';') => p + 4,
+                _ => return false,
+            },
+            [0x1b, b'[', b'M', _, _, _, ..] => 6,
+            _ => return false,
+        };
+        d = &d[n..];
+    }
+    true
+}
+
+/// Whether the box at the bottom where Claude is typed to holds text that hasn't been sent. Its suggestions are drawn dim or in the grey of
+/// the prompt sign, and don't count. None when there is no such box on the screen.
+pub fn unsent(screen: &vt100::Screen) -> Option<bool> {
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let at = |r: u16, c: u16| screen.cell(r, c).map(|x| x.contents()).unwrap_or("");
+    let rule = |r: u16| (0..cols).filter(|&c| at(r, c) == "─").count() >= 5;
+    let end = (0..rows).rev().find(|&r| rule(r))?;
+    let top = (0..end).rev().find(|&r| rule(r)).map_or(0, |r| r + 1);
+    // A message of several lines has the sign on its first line only.
+    let (first, sign) = (top..end).find_map(|r| (0..cols.min(4)).find(|&c| matches!(at(r, c), "❯" | ">" | "!")).map(|c| (r, c)))?;
+    let grey = screen.cell(first, sign).map(|c| c.fgcolor()).filter(|c| *c != vt100::Color::Default);
+    if at(first, sign) == "!" { return Some(true); }
+    for r in first..end {
+        for c in 0..cols {
+            if r == first && c <= sign { continue; }
+            let Some(cell) = screen.cell(r, c) else { continue };
+            if cell.contents().trim_matches(|x: char| x.is_whitespace() || x == '\u{a0}').is_empty() || cell.dim() { continue; }
+            // The first letter of a suggestion is drawn under a block cursor.
+            if cell.inverse() && screen.cell(r, c + 1).is_none_or(|n| n.dim() || !n.has_contents()) { continue; }
+            if grey.is_some() && Some(cell.fgcolor()) == grey { continue; }
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn nz(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v.max(1)).unwrap()
 }
@@ -147,6 +194,8 @@ pub struct Spawn {
     pub cols: u16,
     pub rows: u16,
     pub env: Vec<(String, String)>,
+    /// When it was first opened; a session brought back after a restart keeps that, so it can still be told apart from a new one.
+    pub created: Option<u64>,
 }
 
 impl Session {
@@ -199,7 +248,7 @@ impl Session {
         let has_command = s.command.is_some();
         let pid = child.id() as i32;
         let wait = move || child.wait().map(|s| s.code().unwrap_or_else(|| 128 + s.signal().unwrap_or(0))).unwrap_or(-1);
-        Self::run(id, s.name, crate::util::now_secs(), pid, s.command, has_command, pty.master, (ws.ws_col, ws.ws_row), String::new(), &[], wait, events)
+        Self::run(id, s.name, s.created.unwrap_or_else(crate::util::now_secs), pid, s.command, has_command, pty.master, (ws.ws_col, ws.ws_row), String::new(), &[], wait, events)
     }
 
     /// Takes over a session from the version of Ripple that ran before an update. Its program never noticed: same process, same terminal.
@@ -284,6 +333,8 @@ impl Session {
                 // The shell's own start-up output is not work either.
                 reactive_until: std::time::Instant::now() + std::time::Duration::from_secs(3),
                 entered,
+                last_key: None,
+                last_touch: None,
             }),
             write_lock: tokio::sync::Mutex::new(()),
             tx,
@@ -523,6 +574,27 @@ impl Session {
         inner.parser.screen().contents()
     }
 
+    /// See [unsent].
+    pub fn has_draft(&self) -> bool {
+        unsent(self.inner.lock().unwrap().parser.screen()).unwrap_or(false)
+    }
+
+    /// Someone typed (or used the mouse) here, on whichever window or phone. What terminals send by themselves doesn't count.
+    pub fn by_hand(&self, data: &[u8]) {
+        if data.is_empty() || automatic(data) { return; }
+        let now = Some(std::time::Instant::now());
+        let mut inner = self.inner.lock().unwrap();
+        inner.last_touch = now;
+        if !only_mouse(data) { inner.last_key = now; }
+    }
+
+    /// How long ago a person last pressed a key here, and last did anything here.
+    pub fn hands_off(&self) -> (std::time::Duration, std::time::Duration) {
+        let inner = self.inner.lock().unwrap();
+        let ago = |t: Option<std::time::Instant>| t.map_or(std::time::Duration::MAX, |t| t.elapsed());
+        (ago(inner.last_key), ago(inner.last_touch))
+    }
+
     fn next_use(&self) -> u64 {
         self.uses.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
@@ -617,27 +689,65 @@ impl Session {
         })
     }
 
+    /// Ends everything in this terminal, the way closing a terminal window does. The program in the foreground has a process group of its own,
+    /// so signalling only the shell left it running, and as long as it did, the session stayed on the list. Programs put in the background
+    /// are told the terminal is gone, but one that chose to outlive it may.
     pub fn kill(&self) {
+        let front = unsafe { libc::tcgetpgrp(self.master.get_ref().as_raw_fd()) };
+        let all = in_session(self.pid);
         unsafe {
-            libc::kill(-self.pid, libc::SIGHUP);
-            libc::kill(self.pid, libc::SIGHUP);
+            for &p in all.iter().chain([&self.pid]) {
+                libc::kill(p, libc::SIGHUP);
+                libc::kill(p, libc::SIGCONT); // a stopped program can't act on it otherwise
+            }
         }
         let pid = self.pid;
+        // Whoever is attached learns it now, not when the last program has gone.
+        self.ended.send_if_modified(|e| if e.is_none() { *e = Some(128 + libc::SIGHUP); true } else { false });
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            unsafe {
-                if libc::kill(pid, 0) == 0 {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
-                }
+            // Numbers are used again: only what still belongs to this terminal.
+            for p in in_session(pid) {
+                unsafe { if p == pid || (front > 0 && libc::getpgid(p) == front) { libc::kill(p, libc::SIGKILL); } }
             }
         });
     }
 }
 
+/// The processes of a terminal session (those whose session number is its first program's).
+fn in_session(sid: i32) -> Vec<i32> {
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&p| unsafe { libc::getsid(p) } == sid).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::automatic;
+    use super::{automatic, only_mouse, unsent};
+
+    #[test]
+    fn unsent_text_is_told_from_suggestions() {
+        let line = "\x1b[38;2;136;136;136m──────────\x1b[m\r\n";
+        let see = |inside: &str| {
+            let mut p = vt100::Parser::new(std::num::NonZeroU16::new(12).unwrap(), std::num::NonZeroU16::new(60).unwrap(), 0);
+            p.process(format!("answer\r\n{line}\x1b[38;2;168;168;168m❯\u{a0}{inside}\r\n{line}  \x1b[38;2;255;193;7m⏵⏵ auto mode on (shift+tab to cycle)").as_bytes());
+            unsent(p.screen())
+        };
+        assert_eq!(see(""), Some(false));
+        assert_eq!(see("\x1b[mwait, also"), Some(true));
+        assert_eq!(see("\x1b[m\r\n  second line only"), Some(true));
+        assert_eq!(see("\x1b[38;2;177;185;249m/clear"), Some(true));
+        assert_eq!(see("Try \"fix the tests\""), Some(false));
+        assert_eq!(see("\x1b[m\x1b[7mT\x1b[27;2mry this"), Some(false));
+        let mut shell = vt100::Parser::new(std::num::NonZeroU16::new(5).unwrap(), std::num::NonZeroU16::new(40).unwrap(), 0);
+        shell.process(b"~> ls");
+        assert_eq!(unsent(shell.screen()), None);
+    }
+
+    #[test]
+    fn the_mouse_is_not_a_key() {
+        for m in [&b"\x1b[<35;10;4M"[..], b"\x1b[<0;3;4m\x1b[<65;1;1M", b"\x1b[M abc"[..6].as_ref()] { assert!(only_mouse(m)); }
+        for k in [&b"a"[..], b"\x1b[A", b"\x1b[<0;3;4Mx", b""] { assert!(!only_mouse(k)); }
+    }
 
     #[test]
     fn answers_are_not_typing() {

@@ -299,7 +299,9 @@ public final class TerminalBuffer {
             // Copy away old state and update new:
             TerminalRow[] oldLines = mLines;
             mLines = new TerminalRow[newTotalRows];
-            for (int i = 0; i < newTotalRows; i++)
+            // Ripple: only the screen itself. Room for the history is made line by line as it fills (see scrollDownOneLine): making all of it
+            // here took tens of megabytes for every open terminal at each change of width, and ran the app out of memory.
+            for (int i = 0; i < Math.min(newRows, newTotalRows); i++)
                 mLines[i] = new TerminalRow(newColumns, currentStyle);
 
             final int oldActiveTranscriptRows = mActiveTranscriptRows;
@@ -330,6 +332,7 @@ public final class TerminalBuffer {
                 internalOldRow = (internalOldRow < 0) ? (oldTotalRows + internalOldRow) : (internalOldRow % oldTotalRows);
 
                 TerminalRow oldLine = oldLines[internalOldRow];
+                oldLines[internalOldRow] = null; // Each line is needed once: never hold the old and the new history at the same time.
                 boolean cursorAtThisRow = externalOldRow == oldCursorRow;
                 // The cursor may only be on a non-null line, which we should not skip:
                 if (oldLine == null || (!(!newCursorPlaced && cursorAtThisRow)) && oldLine.isBlank()) {
@@ -557,6 +560,19 @@ public final class TerminalBuffer {
         }
     }
 
+    /** Ripple: forgets the oldest lines until at most [maxRows] of the transcript are left, to free their memory. */
+    public synchronized void trimTranscript(int maxRows) {
+        while (mActiveTranscriptRows > Math.max(0, maxRows)) {
+            mLines[externalToInternalRow(-mActiveTranscriptRows)] = null;
+            mActiveTranscriptRows--;
+        }
+    }
+
+    /** Ripple: roughly how much memory the lines take, in bytes. */
+    public long memoryUse() {
+        return (long) (mActiveTranscriptRows + mScreenRows) * (11L * mColumns + 96);
+    }
+
     public synchronized void clearTranscript() {
         if (mScreenFirstRow < mActiveTranscriptRows) {
             Arrays.fill(mLines, mTotalRows + mScreenFirstRow - mActiveTranscriptRows, mTotalRows, null);
@@ -721,7 +737,7 @@ public final class TerminalBuffer {
 
         if (row + 1 < mTotalRows) {
             TerminalRow nextLine = mLines[row + 1];
-            if (nextLine.mHasTerminalBitmap) {
+            if (nextLine != null && nextLine.mHasTerminalBitmap) {
                 for (int column = 0; column < mColumns; column++) {
                     long columnStyle = nextLine.getStyle(column);
                     int bitmapNum = TextStyle.getTerminalBitmapNum(columnStyle);

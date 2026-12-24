@@ -21,7 +21,7 @@ CLIENT = Path(os.environ.get("RIPPLE_TEST_CLIENT_BINARY", str(BINARY)))
 
 class MonitorDaemonTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="ripple-monitor-test-", dir="/tmp/opencode")
+        self.temp = tempfile.TemporaryDirectory(prefix="ripple-monitor-test-", dir="/tmp")
         self.root = Path(self.temp.name)
         (self.root / "config/ripple").mkdir(parents=True)
         (self.root / "run").mkdir()
@@ -34,7 +34,7 @@ class MonitorDaemonTest(unittest.TestCase):
                   "restore_sessions": False, "notify_quiet_secs": 0, "shared_dir": str(self.root / "shared")}
         (self.root / "config/ripple/config.json").write_text(json.dumps(config))
         env = dict(os.environ, HOME=str(self.root / "home"), XDG_CONFIG_HOME=str(self.root / "config"),
-                   XDG_RUNTIME_DIR=str(self.root / "run"), SHELL="/bin/sh")
+                   XDG_RUNTIME_DIR=str(self.root / "run"), SHELL="/bin/sh", RIPPLE_TEST_HANDS_OFF="3", DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent")
         env.pop("RIPPLE_SOCKET", None)
         env.pop("INVOCATION_ID", None)
         self.env = env

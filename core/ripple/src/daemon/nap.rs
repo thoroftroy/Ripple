@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 pub const ALARM: &str = "/sys/class/rtc/rtc0/wakealarm";
 static NAPPING: AtomicBool = AtomicBool::new(false);
 
+/// True from the moment a phone asked for sleep until the computer stays awake again, also during its check-ins.
+pub fn napping() -> bool { NAPPING.load(Ordering::SeqCst) }
+
 /// True when this user may set the wake alarm.
 pub fn alarm_ready() -> bool {
     std::fs::OpenOptions::new().write(true).open(ALARM).is_ok()
@@ -103,6 +106,7 @@ pub fn start(d: Arc<Daemon>, plan: Plan) -> Result<(), String> {
             let _ = std::process::Command::new("systemctl").arg("suspend").status();
         }
         NAPPING.store(false, Ordering::SeqCst);
+        super::going::awake(&d);
     });
     Ok(())
 }

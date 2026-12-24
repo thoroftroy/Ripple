@@ -1,5 +1,6 @@
 //! The Ripple daemon that runs on the computer: owns terminal sessions, serves the local desktop
 //! app over a Unix socket and paired phones over QUIC.
+pub mod going;
 pub mod monitor;
 pub mod nap;
 
@@ -247,12 +248,13 @@ impl Daemon {
     }
 
     pub fn new_session(self: &Arc<Self>, name: Option<String>, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16) -> Result<Arc<Session>> {
-        self.new_session_as(None, name, cwd, command, cols, rows)
+        self.new_session_as(None, None, name, cwd, command, cols, rows)
     }
 
     /// Starts a session, reusing `want` as its number when it is free (sessions restored after a restart keep their number,
     /// so a phone that was showing session 3 finds the same session 3 again, not a different one or "ended").
-    pub fn new_session_as(self: &Arc<Self>, want: Option<u32>, name: Option<String>, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16) -> Result<Arc<Session>> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_session_as(self: &Arc<Self>, want: Option<u32>, created: Option<u64>, name: Option<String>, cwd: Option<String>, command: Option<String>, cols: u16, rows: u16) -> Result<Arc<Session>> {
         let id = match want.filter(|w| *w > 0 && !self.sessions.lock().unwrap().contains_key(w)) {
             Some(w) => { self.next_id.fetch_max(w + 1, Ordering::SeqCst); w }
             None => self.next_id.fetch_add(1, Ordering::SeqCst),
@@ -264,7 +266,7 @@ impl Daemon {
         };
         let name = name.filter(|n| !n.trim().is_empty()).unwrap_or(default_name);
         let env = self.session_env.lock().unwrap().clone();
-        let sess = Session::spawn(id, Spawn { name, cwd, command, shell, cols, rows, env }, self.events.clone())?;
+        let sess = Session::spawn(id, Spawn { name, cwd, command, shell, cols, rows, env, created }, self.events.clone())?;
         self.keep(&sess);
         Ok(sess)
     }
@@ -304,10 +306,12 @@ impl Daemon {
                 }
             }
             let code = *ended.borrow();
+            // Closed on purpose: it was taken off the list then, and everyone was told.
+            if me.closed_by_user.lock().unwrap().contains(&id) { return; }
             me.sessions.lock().unwrap().remove(&id);
             // Stopped by a signal or an error (as at shutdown), not closed with "exit": remember it for a little while.
             if let Some(entry) = me.last_saved.lock().unwrap().remove(&id) {
-                if code != Some(0) && !me.closed_by_user.lock().unwrap().remove(&id) {
+                if code != Some(0) {
                     me.lately_ended.lock().unwrap().push((entry, std::time::Instant::now()));
                 }
             }
@@ -338,7 +342,7 @@ impl Daemon {
         }
         let live: Vec<(u32, Value)> = self.sessions.lock().unwrap().iter().map(|(id, s)| {
             let sum = s.summary();
-            (*id, json!({"id": *id, "name": s.name.lock().unwrap().clone(), "cwd": sum["cwd"], "command": s.command, "cols": sum["cols"], "rows": sum["rows"]}))
+            (*id, json!({"id": *id, "name": s.name.lock().unwrap().clone(), "cwd": sum["cwd"], "command": s.command, "cols": sum["cols"], "rows": sum["rows"], "created": s.created}))
         }).collect();
         {
             let mut saved = self.last_saved.lock().unwrap();
@@ -363,7 +367,17 @@ impl Daemon {
     }
 
     /// A session closed on purpose (from the phone or the computer): it is not brought back after a restart.
-    pub fn mark_closed(&self, id: u32) { self.closed_by_user.lock().unwrap().insert(id); }
+    /// It leaves the list at once and for good, whatever its programs do: waiting for the last of them to stop kept sessions around (and
+    /// brought them back after a restart) when something in them didn't care that the terminal was closed.
+    pub fn close_session(&self, s: &Arc<Session>) {
+        self.closed_by_user.lock().unwrap().insert(s.id);
+        self.sessions.lock().unwrap().remove(&s.id);
+        self.last_saved.lock().unwrap().remove(&s.id);
+        s.kill();
+        self.save_sessions();
+        let _ = self.events.send(json!({"event": "ended", "session": s.id, "code": 0}));
+        self.sessions_changed();
+    }
 
     pub fn restore_sessions(self: &Arc<Self>) {
         if !self.cfg.read().unwrap().restore_sessions {
@@ -381,7 +395,7 @@ impl Daemon {
             let cols = v["cols"].as_u64().unwrap_or(100) as u16;
             let rows = v["rows"].as_u64().unwrap_or(30) as u16;
             let want = v["id"].as_u64().map(|i| i as u32);
-            let _ = self.new_session_as(want, name, cwd, command, cols, rows);
+            let _ = self.new_session_as(want, v["created"].as_u64(), name, cwd, command, cols, rows);
         }
     }
 
@@ -455,6 +469,7 @@ pub async fn run() -> Result<()> {
     }
     server::serve_unix(d.clone(), &sock).await?;
     reach::start(d.clone()).await;
+    going::start(d.clone(), before.is_some());
     // Background upkeep: quiet-session notifications.
     let me = d.clone();
     tokio::spawn(async move {
