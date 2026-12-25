@@ -1,5 +1,17 @@
 # Ripple changelog
 
+## v0.13.0
+
+For the computer: Ripple for Linux 0.1.41. The remote desktop needs it for the steadiest pointer, but the jumping is fixed with an older one too.
+
+- **Fixed: the remote desktop's cursor jumped around** (reported 24 December). The phone moved its pointer at once, and then the computer's own report of where the pointer had been a moment earlier pulled it back, so every slow connection turned a movement into a fight. The phone now knows which of its movements a report already includes (0.1.41), and with an older computer it ignores reports while you are moving
+- **A joystick.** The first button under the picture chooses how to point: **Joystick** (push further to go faster, with buttons for left, hold and right, and a stick for scrolling), **Trackpad**, or **Touch**. A slider sets the speed, and slow movements are finer than quick ones
+- Resting a finger on the trackpad no longer starts dragging by accident. Hold still and let go for a right click; the Hold button is for dragging
+- **The monitor is an eye in the top bar** instead of a tab, with a number when something is being watched
+- **A new monitor screen.** Each Claude has a card: what it is doing, the last thing it said, a box to answer it and buttons for its questions, without opening the terminal. Below that, what happens when it stops: nothing, tell me, or keep it going. "Keep it going" can be changed while it runs: what it says, how often, until when, or until Claude says certain words
+- When all of them are finished: tell me, sleep, shut down or run a command, each one tap, with 30 seconds to cancel
+- Back closes an open menu again. On Android 13 and later it did nothing
+
 ## v0.12.0
 
 For the computer: Ripple for Linux 0.1.40. Update it with the banner in the app; most of this works with an older one too, but the parts marked (0.1.40) need it.

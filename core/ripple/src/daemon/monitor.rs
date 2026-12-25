@@ -236,6 +236,7 @@ impl Monitors {
         }
         // 0 means no count limit: it keeps going until stopped, the time limit, or Claude says it is truly finished.
         if let Some(n) = req["max_nudges"].as_u64() { item["max_nudges"] = json!(n.min(100_000)); }
+        if let Some(f) = req["finish_phrase"].as_str() { item["finish_phrase"] = json!(squash(f.trim())); }
         if let Some(b) = req["paused"].as_bool() { item["paused"] = json!(b); }
         if req["send_now"].as_bool() == Some(true) { item["send_now"] = json!(true); }
         if let Some(h) = req["until_hours"].as_f64() {

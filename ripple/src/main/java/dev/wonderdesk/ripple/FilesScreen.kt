@@ -225,7 +225,7 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
                                     onLongClick = { menu = e },
                                     onClick = { if (e.dir) go(child(e)) else open(e, share = false) },
                                 )
-                                DropdownMenu(menu == e, { menu = null }) {
+                                DropdownMenu(menu == e, { menu = null }) { MenuBack { menu = null };
                                     if (!e.dir) {
                                         DropdownMenuItem({ Text("Save to Downloads") }, { menu = null; scope.launch(Dispatchers.IO) { Transfers.downloadToDownloads(context, fp, child(e), e.name) }; toast("Saving ${e.name}…") })
                                         DropdownMenuItem({ Text("Open with…") }, { menu = null; open(e, false, choose = true) })

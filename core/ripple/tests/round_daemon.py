@@ -112,7 +112,7 @@ def never_types_over_a_person():
         end = time.time() + 16
         while time.time() < end: assert f.sent() == [], f.sent(); time.sleep(.3)
         assert f.state() == "typing", f.state(); assert "never sent" in f.label(), f.label()
-        f.type(" done"); f.type("\r"); until(lambda: f.sent()); assert f.sent() == ["dear claude\\nsecond\\nthird done"], f.sent()
+        f.type(" done"); time.sleep(.6); f.type("\r"); until(lambda: f.sent()); assert f.sent() == ["dear claude\\nsecond\\nthird done"], f.sent()
         t = time.time(); until(lambda: len(f.sent()) > 1, 25, "carry on after the person was done"); assert f.sent()[1] == "CARRY ON"; assert time.time() - t > 4
     finally: f.d.stop()
 

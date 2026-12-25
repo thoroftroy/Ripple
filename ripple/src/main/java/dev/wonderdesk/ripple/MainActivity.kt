@@ -181,7 +181,7 @@ fun HomeScreen(open: (Screen) -> Unit) {
                         Box {
                             ListRow(c.name, subtitle = sub, icon = WonderIcons.DeveloperBoard, chevron = true,
                                 onLongClick = { menuFor = c }, onClick = { open(Screen.Remote(c.fp)) })
-                            DropdownMenu(menuFor == c, { menuFor = null }) {
+                            DropdownMenu(menuFor == c, { menuFor = null }) { MenuBack { menuFor = null };
                                 DropdownMenuItem({ Text("Files") }, { menuFor = null; open(Screen.Files(c.fp)) })
                                 DropdownMenuItem({ Text("Wake it up") }, { menuFor = null; scope.launch { toast(withContext(Dispatchers.IO) { Wake.send(c) }) } })
                                 DropdownMenuItem({ Text("Forget this computer") }, { menuFor = null; confirmForget = c })
@@ -251,8 +251,18 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     var updating by rememberSaveable(fp) { mutableStateOf(false) }
     LaunchedEffect(link, connected) { if (connected) { delay(3000); ComputerUpdate.check(link) } }
     var showMonitor by rememberSaveable(fp) { mutableStateOf(false) }
+    // Back closes the monitor first, not the whole computer.
+    androidx.activity.compose.BackHandler(showMonitor) { showMonitor = false }
+    var watching by remember(link) { mutableIntStateOf(0) }
+    val looking = rememberIsResumed()
+    LaunchedEffect(link, connected, looking, showMonitor) {
+        while (connected && looking) {
+            withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "monitor_list")) }.onSuccess { o -> val l = o.optJSONArray("monitors"); watching = (0 until (l?.length() ?: 0)).count { l!!.optJSONObject(it)?.optString("status") in setOf("watching", "countdown") } }
+            delay(if (showMonitor) 5000 else 30_000)
+        }
+    }
     val showUsage = remember { Store.showUsage(context) }
-    val usageState by rememberUsage(link, connected, showUsage || showMonitor)
+    val usageState by rememberUsage(link, connected, showUsage)
     var eco by remember(link) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(link, connected) { if (connected) eco = withContext(Dispatchers.IO) { link.ecoState() } }
     val usage = usageState.usage
@@ -294,8 +304,13 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         onBack = { open(Screen.Home) },
         actions = {
             ToolbarButton(WonderIcons.Add, "New session", { showNew = true }, enabled = connected)
-            // The Monitor tab is in the tab row; without that row it is here.
-            if (!showTabs) ToolbarButton(WonderIcons.Visibility, "Monitor", { showMonitor = !showMonitor }, enabled = connected)
+            Box {
+                ToolbarButton(WonderIcons.Visibility, if (showMonitor) "Back to the terminal" else "How Claude is doing", { showMonitor = !showMonitor }, enabled = connected || showMonitor, tint = if (showMonitor) wonderPalette().accent else null)
+                // How many are being watched.
+                if (watching > 0) Box(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 4.dp).size(16.dp).clip(RoundedCornerShape(50)).background(Color(0xFF2E9E44)), contentAlignment = Alignment.Center) {
+                    Text("$watching", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, lineHeight = 10.sp)
+                }
+            }
             if (showFiles) ToolbarButton(WonderIcons.Folder, "Files", { open(Screen.Files(fp, info?.cwd ?: "")) })
         },
         menu = listOfNotNull(
@@ -373,12 +388,10 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             if (showTabs) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).scrollRow().padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Chip("Monitor", showMonitor, { showMonitor = !showMonitor }, WonderIcons.Visibility)
-                    Spacer(Modifier.width(4.dp))
                     sessions.forEach { s ->
                         Box {
                             SessionTab(s, s.id == current && !showMonitor, onClick = { current = s.id; showMonitor = false }, onLong = { tabMenu = s })
-                            DropdownMenu(tabMenu == s, { tabMenu = null }) {
+                            DropdownMenu(tabMenu == s, { tabMenu = null }) { MenuBack { tabMenu = null };
                                 DropdownMenuItem({ Text("Rename") }, { tabMenu = null; renaming = s })
                                 DropdownMenuItem({ Text("Files in this folder") }, { tabMenu = null; open(Screen.Files(fp, s.cwd)) })
                                 DropdownMenuItem({ Text("End session") }, {
@@ -396,7 +409,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (showMonitor) {
-                    RippleMonitorPane(link, sessions, connected, usage) { showStats = true }
+                    RippleMonitorPane(link, sessions, connected) { id -> current = id; showMonitor = false }
                 } else if (terminal != null) {
                     key(terminal) {
                         TerminalPane(terminal.session, Modifier.fillMaxSize(), mods, onViewReady = { termView = it }, onTap = { terminal.takeBack() })

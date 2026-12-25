@@ -427,6 +427,23 @@ fun ToolbarButton(icon: ImageVector, description: String, onClick: () -> Unit, e
     }
 }
 
+/**
+ * Put this first in a DropdownMenu so that Back closes it. A menu is a window of its own, and with the newer back handling (Android 13 and
+ * later, enableOnBackInvokedCallback) this Compose version doesn't listen for Back there, so it did nothing.
+ */
+@Composable
+fun MenuBack(onClose: () -> Unit) {
+    if (android.os.Build.VERSION.SDK_INT < 33) return
+    val view = androidx.compose.ui.platform.LocalView.current; val close by androidx.compose.runtime.rememberUpdatedState(onClose)
+    androidx.compose.runtime.DisposableEffect(view) {
+        val back = android.window.OnBackInvokedCallback { close() }
+        var on: android.window.OnBackInvokedDispatcher? = null; var gone = false
+        // The window is only there once the menu has been attached.
+        view.post { if (!gone) on = view.findOnBackInvokedDispatcher()?.also { it.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, back) } }
+        onDispose { gone = true; on?.unregisterOnBackInvokedCallback(back) }
+    }
+}
+
 @Composable
 fun OverflowMenu(items: List<WonderMenuItem>) {
     var open by remember { mutableStateOf(false) }
@@ -434,6 +451,7 @@ fun OverflowMenu(items: List<WonderMenuItem>) {
     Box {
         ToolbarButton(WonderIcons.MoreVert, "More options", { open = true })
         DropdownMenu(open, { open = false }, modifier = Modifier.background(p.panel)) {
+            MenuBack { open = false }
             items.forEach { item ->
                 DropdownMenuItem(
                     text = { Text(item.label, color = if (item.danger) p.danger else p.text) },

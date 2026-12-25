@@ -68,10 +68,13 @@ object Store {
     fun keepWords(c: Context): String? = prefs(c).getString("keep_words", null)?.takeIf { it.isNotBlank() }
     fun keepTimes(c: Context) = prefs(c).getInt("keep_times", 20)
     fun setKeep(c: Context, words: String, times: Int) = prefs(c).edit().putString("keep_words", words.trim()).putInt("keep_times", times).apply()
-    fun desktopHelpSeen(c: Context) = prefs(c).getBoolean("desktop_help_seen", false)
-    fun setDesktopHelpSeen(c: Context) = prefs(c).edit().putBoolean("desktop_help_seen", true).apply()
-    fun desktopTrackpad(c: Context) = prefs(c).getBoolean("desktop_trackpad", true)
-    fun setDesktopTrackpad(c: Context, v: Boolean) = prefs(c).edit().putBoolean("desktop_trackpad", v).apply()
+    fun desktopHelpSeen(c: Context) = prefs(c).getBoolean("desktop_help_seen_2", false)
+    fun setDesktopHelpSeen(c: Context) = prefs(c).edit().putBoolean("desktop_help_seen_2", true).apply()
+    /** trackpad, stick or touch. Before there was a joystick this was only trackpad or not. */
+    fun desktopMode(c: Context): String = prefs(c).getString("desktop_mode", null) ?: if (prefs(c).getBoolean("desktop_trackpad", true)) "trackpad" else "touch"
+    fun setDesktopMode(c: Context, v: String) = prefs(c).edit().putString("desktop_mode", v).apply()
+    fun desktopSpeed(c: Context) = prefs(c).getFloat("desktop_speed", 1f)
+    fun setDesktopSpeed(c: Context, v: Float) = prefs(c).edit().putFloat("desktop_speed", v).apply()
     fun clipSync(c: Context) = prefs(c).getBoolean("clip_sync", true)
     fun setClipSync(c: Context, v: Boolean) = prefs(c).edit().putBoolean("clip_sync", v).apply()
     fun showFiles(c: Context) = prefs(c).getBoolean("show_files", true)

@@ -3,7 +3,8 @@
 //! The phone opens a stream with {"op": "screen"}. The reply is {"ok", "w", "h"} (the whole X screen in pixels), then:
 //! - JSON frames {"f": {"w", "h", "cx", "cy", "n"}} each followed by data frames holding the n bytes of a JPEG of the screen scaled to w × h,
 //!   sent only when the picture changed;
-//! - JSON frames {"c": [x, y]} when only the pointer moved.
+//! - JSON frames {"c": [x, y, s]} when only the pointer moved. The s, and "cs" in an "f", is the number the phone gave its last movement
+//!   that had been done by then ("s" in "move", "down", "up" and "click"), so it can tell an old position from the pointer having moved here.
 //! The phone writes JSON frames back: {"t": "move", "x", "y"}, {"t": "down"/"up"/"click", "b": 1..7}, {"t": "key", "sym", "mods": []},
 //! {"t": "text", "s"} and {"t": "q", "w", "fps", "quality", "mon"} to change the picture size, rate, JPEG quality and monitor
 //! (an index into the reply's "monitors", or -1 for the whole screen). Each "f" also carries the shown region (x, y, rw, rh).
@@ -20,7 +21,7 @@
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use x11rb::connection::{Connection, RequestConnection as _};
@@ -226,10 +227,14 @@ fn input(c: &RustConnection, root: Window, keys: &mut Keys, m: &Value, shared: &
         _ => {}
     }
     c.flush()?;
+    // After the request is on its way to the X server, which answers in order: a position asked for from now on includes it.
+    if let Some(s) = m["s"].as_i64() { shared.done.store(s, Ordering::Release); }
     Ok(())
 }
 
 struct Shared {
+    /// The number of the phone's last pointer movement that was carried out.
+    done: AtomicI64,
     tiles: bool,
     /// The part being looked at when zoomed in (x, y, w, h), and how many pixels wide to send it.
     view: std::sync::Mutex<Option<(i32, i32, i32, i32, u32)>>,
@@ -246,7 +251,7 @@ struct Shared {
 
 enum Out {
     Frame { meta: Value, data: Vec<u8> },
-    Cursor(i16, i16),
+    Cursor(i16, i16, i64),
 }
 
 /// Size of the squares the picture is compared in.
@@ -354,7 +359,7 @@ fn capture_loop(c: Arc<RustConnection>, root: Window, sw: u16, sh: u16, shared: 
     let mut old_key = (0i32, 0i32, 0usize, 0usize, 0usize);
     let mut soft: Vec<bool> = vec![];
     let mut coarse = false;
-    let mut last_cursor = (-1i16, -1i16);
+    let mut last_cursor = (-1i16, -1i16, 0i64);
     let mut on_way: std::collections::VecDeque<(u64, Instant)> = Default::default();
     let mut id = 0u64;
     let mut quality = shared.quality.load(Ordering::Relaxed) as f32;
@@ -382,7 +387,8 @@ fn capture_loop(c: Arc<RustConnection>, root: Window, sw: u16, sh: u16, shared: 
             }
             continue;
         }
-        let cursor = c.query_pointer(root).ok().and_then(|r| r.reply().ok()).map(|p| (p.root_x, p.root_y)).unwrap_or(last_cursor);
+        let done = shared.done.load(Ordering::Acquire);
+        let cursor = c.query_pointer(root).ok().and_then(|r| r.reply().ok()).map(|p| (p.root_x, p.root_y, done)).unwrap_or(last_cursor);
         let mut drawn = damage.is_none();
         while let Ok(Some(e)) = c.poll_for_event() { if matches!(e, x11rb::protocol::Event::DamageNotify(_)) { drawn = true; } }
         let (mx, my, mw, mh) = *shared.region.lock().unwrap();
@@ -428,7 +434,7 @@ fn capture_loop(c: Arc<RustConnection>, root: Window, sw: u16, sh: u16, shared: 
                 }
                 for (s, m) in soft.iter_mut().zip(&marks) { if *m { *s = q + 1.0 < best; } }
                 id += 1;
-                let mut f = json!({"w": dw, "h": dh, "cx": cursor.0, "cy": cursor.1, "n": data.len(), "x": rx, "y": ry, "rw": rw, "rh": rh});
+                let mut f = json!({"w": dw, "h": dh, "cx": cursor.0, "cy": cursor.1, "cs": cursor.2, "n": data.len(), "x": rx, "y": ry, "rw": rw, "rh": rh});
                 if shared.tiles { f["id"] = json!(id); f["all"] = json!(all); f["t"] = json!(list); f["q"] = json!(q as u32); }
                 if tx.blocking_send(Out::Frame { meta: json!({"f": f}), data }).is_err() { return; }
                 on_way.push_back((id, Instant::now()));
@@ -441,7 +447,7 @@ fn capture_loop(c: Arc<RustConnection>, root: Window, sw: u16, sh: u16, shared: 
         }
         if cursor != last_cursor {
             last_cursor = cursor;
-            if tx.blocking_send(Out::Cursor(cursor.0, cursor.1)).is_err() { return; }
+            if tx.blocking_send(Out::Cursor(cursor.0, cursor.1, cursor.2)).is_err() { return; }
         }
         let spent = started.elapsed();
         if spent < period { std::thread::sleep(period - spent); }
@@ -485,6 +491,7 @@ where
     let (want_tx, want_rx) = std::sync::mpsc::channel::<u64>();
     let tiles = req["tiles"].as_bool().unwrap_or(false);
     let shared = Arc::new(Shared {
+        done: AtomicI64::new(0),
         tiles,
         view: std::sync::Mutex::new(None),
         acks: std::sync::Mutex::new(want_tx.clone()),
@@ -528,7 +535,7 @@ where
                         // Older phones don't answer: written counts as received.
                         if !tiles { let _ = want_tx.send(u64::MAX); }
                     }
-                    Some(Out::Cursor(x, y)) => proto::write_json(&mut w, &json!({"c": [x, y]})).await?,
+                    Some(Out::Cursor(x, y, s)) => proto::write_json(&mut w, &json!({"c": [x, y, s]})).await?,
                     None => { proto::write_json(&mut w, &json!({"error": "The screen can't be read (only 24-bit colour desktops work)"})).await?; break; }
                 },
                 _ = tokio::time::sleep(Duration::from_secs(1)) => { if reader.is_finished() { break; } }
