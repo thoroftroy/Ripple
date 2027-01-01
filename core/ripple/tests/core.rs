@@ -150,10 +150,10 @@ async fn redraws_after_resizes_are_not_a_finished_job() {
     for i in 0..10 {
         s.resize(80 + (i % 2) as u16 * 10, 24);
         tokio::time::sleep(Duration::from_millis(1000)).await;
-        s.check_quiet(3);
+        s.check_quiet(3, true);
     }
     tokio::time::sleep(Duration::from_millis(3500)).await;
-    s.check_quiet(3);
+    s.check_quiet(3, true);
     assert_eq!(quiet_alerts(&mut rx), 0, "screen: {}", s.peek());
     s.kill();
 }
@@ -162,8 +162,8 @@ async fn redraws_after_resizes_are_not_a_finished_job() {
 async fn a_long_job_going_quiet_is_reported_once() {
     let (s, mut rx) = spawn_with_events("sleep 3.5; i=0; while [ $i -lt 10 ]; do echo working $i; i=$((i+1)); sleep 1; done; sleep 60");
     tokio::time::sleep(Duration::from_millis(17_500)).await;
-    s.check_quiet(3);
-    s.check_quiet(3);
+    s.check_quiet(3, true);
+    s.check_quiet(3, true);
     assert_eq!(quiet_alerts(&mut rx), 1, "screen: {}", s.peek());
     s.kill();
 }

@@ -320,8 +320,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             info?.let { WonderMenuItem("End session", WonderIcons.Close, danger = true) { link.dismiss(it.id) } },
             if (connected) WonderMenuItem("Computer usage", WonderIcons.Speed) { showStats = true } else null,
             if (connected && Store.clipSync(context)) WonderMenuItem("Clipboard history", WonderIcons.ContentPaste) { clips = true } else null,
-            if (connected) WonderMenuItem("Remote desktop (see and control the screen)", WonderIcons.Cast) { open(Screen.Desktop(fp)) } else null,
-            WonderMenuItem("Notepads and folders (with Scribble)", WonderIcons.Notes) { open(Screen.Notepads(fp)) },
+            if (connected) WonderMenuItem("Remote desktop", WonderIcons.Cast) { open(Screen.Desktop(fp)) } else null,
+            WonderMenuItem("Notepads and folders", WonderIcons.Notes) { open(Screen.Notepads(fp)) },
             if (connected && showPower) WonderMenuItem("Sleep the computer", WonderIcons.Bedtime) { confirmSleep = true } else null,
             if (connected && showPower) WonderMenuItem("Lock the computer", WonderIcons.Lock) {
                 scope.launch {
@@ -330,7 +330,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
                 }
             } else null,
             // Offer the one that applies: the computer says whether it is in eco mode (an older Ripple there can't, so both show).
-            if (connected && showPower && eco != true) WonderMenuItem("Eco mode (stay reachable, use less power)", WonderIcons.Bedtime) {
+            if (connected && showPower && eco != true) WonderMenuItem("Eco mode", WonderIcons.Bedtime) {
                 scope.launch {
                     val r = withContext(Dispatchers.IO) { link.ask(JSONObject().put("op", "power").put("action", "eco")) }
                     toast(r.fold({ "${link.computer.name} is in eco mode: screen off, low power, still reachable. Use “Leave eco mode” to go back." }, { friendlyError(it.message, link.computer.name) }))

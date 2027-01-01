@@ -71,6 +71,7 @@ fun WonderDialog(
     confirmButton: @Composable () -> Unit,
     dismissButton: @Composable (() -> Unit)? = null
 ) {
+    if (!LocalThemed.current) { WonderKitTheme { WonderDialog(onDismissRequest, title, text, confirmButton, dismissButton) }; return }
     val look = LocalLook.current
     val (shape, container, tonal) = when (look) {
         WonderLook.AQUA -> Triple(

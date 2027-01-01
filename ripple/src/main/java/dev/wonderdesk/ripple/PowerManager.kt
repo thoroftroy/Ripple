@@ -179,9 +179,9 @@ fun PowerManagerScreen(onBack: () -> Unit) {
                             WButton("Eco", { run(c, "eco", "${c.name} is in eco mode: screen off, low power, still reachable") }, Modifier.weight(1f), icon = WonderIcons.Speed, enabled = awake)
                         }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            WButton("Lock", { run(c, "lock", "Locked ${c.name}") }, Modifier.weight(1f), icon = WonderIcons.Lock, enabled = awake)
-                            WButton("Restart", { confirm = Triple(c, "reboot", "Restart ${c.name}?") }, Modifier.weight(1f), icon = WonderIcons.Refresh, enabled = awake)
-                            WButton("Shut down", { confirm = Triple(c, "poweroff", "Shut down ${c.name}?") }, Modifier.weight(1f), icon = WonderIcons.Close, kind = ButtonKind.Danger, enabled = awake)
+                            WButton("Lock", { run(c, "lock", "Locked ${c.name}") }, Modifier.weight(1f), enabled = awake)
+                            WButton("Restart", { confirm = Triple(c, "reboot", "Restart ${c.name}?") }, Modifier.weight(1f), enabled = awake)
+                            WButton("Shut down", { confirm = Triple(c, "poweroff", "Shut down ${c.name}?") }, Modifier.weight(1f), kind = ButtonKind.Danger, enabled = awake)
                         }
                         if (awake && eco != false) WButton(if (eco == true) "Leave eco mode" else "Leave eco mode (if it is in it)", { run(c, "eco_off", "${c.name} is back to normal power") }, Modifier.fillMaxWidth(), kind = ButtonKind.Plain)
                         else if (awake) Text("Normal power (not in eco mode)", Modifier.fillMaxWidth().padding(8.dp), style = MaterialTheme.typography.bodySmall, color = wonderPalette().secondaryText)

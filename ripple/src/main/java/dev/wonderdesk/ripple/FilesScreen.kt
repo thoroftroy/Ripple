@@ -257,10 +257,11 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
                 selected = emptySet(); toast("Copied")
             },
             WonderMenuItem("Properties", WonderIcons.Info) { about = chosen },
-        ) else listOf(
+        ) else listOfNotNull(
             WonderMenuItem("Sort by…", WonderIcons.Sort) { sorting = true },
             WonderMenuItem("Select all", WonderIcons.SelectAll) { selected = shown.orEmpty().map { it.name }.toSet() },
             WonderMenuItem(if (showHidden) "Hide hidden files" else "Show hidden files", WonderIcons.Visibility) { showHidden = !showHidden },
+            if (path != home && path != "/" && on) WonderMenuItem("Edit folder in Scribble", WonderIcons.Notes) { openAsVault(path) } else null,
             WonderMenuItem("Refresh", WonderIcons.Refresh) { reload++ },
         ),
     ) {
@@ -276,7 +277,8 @@ fun FilesScreen(fp: String, startPath: String, onBack: () -> Unit) {
             }
             // Where you are, one tap per folder: jump straight back up to any of them.
             PathBar(path, home) { go(it) }
-            if (path != home && path != "/" && on && busy == null && !choosing && carried == null) WButton("Edit this folder in Scribble", { openAsVault(path) },
+            // Only where there are notes: over a folder of pictures it was just in the way (the menu has it for any folder).
+            if (path != home && path != "/" && on && busy == null && !choosing && carried == null && shown.orEmpty().any { !it.dir && it.name.endsWith(".md", true) }) WButton("Edit this folder in Scribble", { openAsVault(path) },
                 Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 6.dp), icon = WonderIcons.Notes, kind = ButtonKind.Primary)
             busy?.let { LoadingStatus(it, Modifier.fillMaxWidth(), progress = busyProgress, detail = busyDetail, compact = true) }
             if (busy != null && canStop) WButton(if (stop) "Stopping…" else "Stop", { stop = true }, Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp), enabled = !stop)

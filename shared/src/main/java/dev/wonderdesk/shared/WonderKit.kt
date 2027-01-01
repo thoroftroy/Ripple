@@ -1162,7 +1162,7 @@ fun WonderKitTheme(content: @Composable () -> Unit) {
     val colors = if (p.dark) darkColorScheme(primary = p.accent, onPrimary = p.onAccent, secondary = p.accent, background = p.window, surface = p.panel, onSurface = p.text, onBackground = p.text, outline = p.panelBorder, surfaceVariant = p.window, onSurfaceVariant = p.secondaryText, error = p.danger)
                  else lightColorScheme(primary = p.accent, onPrimary = p.onAccent, secondary = p.accent, background = p.window, surface = p.panel, onSurface = p.text, onBackground = p.text, outline = p.panelBorder, surfaceVariant = p.window, onSurfaceVariant = p.secondaryText, error = p.danger)
     CompositionLocalProvider(
-        LocalLook provides look, LocalMotion provides motion, LocalIsDark provides p.dark,
+        LocalLook provides look, LocalMotion provides motion, LocalIsDark provides p.dark, LocalThemed provides true,
         LocalLookPreference provides { l -> ownLook = l; follow = false; prefs.edit().putString("look", l.name).putBoolean("follow_suite", false).apply() },
         LocalMotionPreference provides { m -> ownMotion = m; follow = false; prefs.edit().putString("motion", m.name).putBoolean("follow_suite", false).apply() },
         LocalFollowsSuite provides follow, LocalAccentOverride provides (if (follow) xs.second else 0),

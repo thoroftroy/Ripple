@@ -522,7 +522,7 @@ where
         }
     });
     let mut out = std::io::stdout().lock();
-    let mut code = 0;
+    let code;
     loop {
         match proto::read_frame(&mut r).await {
             Ok(Some(Frame::Data(d))) => {

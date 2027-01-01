@@ -1,5 +1,19 @@
 # Ripple changelog
 
+## v0.14.0
+
+For the computer: Ripple for Linux 0.1.42. Update it with the banner in the app; the parts marked (0.1.42) need it.
+
+- **The monitor tells you** (reported 28 December) (0.1.42). When Claude or OpenCode finishes, or needs an answer, your phone gets a notification, also with Ripple closed and without setting anything up. One switch turns it off
+- **It works with OpenCode too** (0.1.42), and the screen is simpler: what each one is doing and last said, a box to answer, Keep it going, and what the computer does when it is finished
+- **Files can do what a file manager should** (reported 26 and 27 December): select several, copy and move whole folders, ZIP and unpack (0.1.42), sort, share, save to the phone. The cross leaves Files from anywhere, and the path takes you straight to any folder above
+- **Swipe between pictures** in a folder on the computer
+- **The computer usage button works** (reported 26 December): processor, memory, graphics, temperature, network and disk
+- **Sleeping no longer has to break the Wi-Fi** (reported 29 December) (0.1.42). Some Wi-Fi cards (MediaTek) can hang when the computer wakes. Run `ripple wifi-setup` once on the computer, and the card is switched off properly before sleep and started again after
+- "Edit this folder in Scribble" only takes up room in folders with notes. The menu has it for the others
+- Shorter menus, and no more cut-off Restart and Shut down buttons
+- **Every question and name box follows your look.** Many of them had stock purple buttons, and stayed light in the dark looks
+
 ## v0.13.0
 
 For the computer: Ripple for Linux 0.1.41. The remote desktop needs it for the steadiest pointer, but the jumping is fixed with an older one too.

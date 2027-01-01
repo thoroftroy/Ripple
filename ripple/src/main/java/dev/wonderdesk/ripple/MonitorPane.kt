@@ -52,7 +52,7 @@ private class Watch(val session: SessionInfo, val who: String, val state: String
 /** What it is doing, in words, with a colour. */
 private fun stateWords(s: String): Pair<String, Color> = when (s) {
     "working" -> "Working" to Color(0xFF1E7FE8)
-    "ready" -> "Finished, waiting for you" to Color(0xFF2E9E44)
+    "ready" -> "Finished" to Color(0xFF2E9E44)
     "typing" -> "You are writing to it" to Color(0xFF8A5CD6)
     "background" -> "Waiting for its background work" to Color(0xFF1E7FE8)
     "limit" -> "At a usage limit" to Color(0xFFE8831E)

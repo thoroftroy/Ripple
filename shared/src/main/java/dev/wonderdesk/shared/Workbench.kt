@@ -126,7 +126,7 @@ fun WonderTheme(content: @Composable () -> Unit) {
         WonderLook.SUPER -> darkColorScheme(primary = Color(0xFF00F0FF), secondary = Color(0xFFFF2E9A), background = Color(0xFF0D0A1A), surface = Color(0xFF1A1230), onSurface = Color(0xFFF2ECFF), onBackground = Color(0xFFF2ECFF))
     }
     CompositionLocalProvider(LocalLook provides look, LocalLookPreference provides choose, LocalMotion provides motion, LocalMotionPreference provides chooseMotion,
-        LocalIsDark provides look.dark, LocalDarkPreference provides { value -> choose(if (value) WonderLook.DARK else WonderLook.AQUA) }) {
+        LocalThemed provides true, LocalIsDark provides look.dark, LocalDarkPreference provides { value -> choose(if (value) WonderLook.DARK else WonderLook.AQUA) }) {
         MaterialTheme(colorScheme = colors, typography = wonderTypography(look)) {
             CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onBackground, content = content)
         }
@@ -139,6 +139,8 @@ val LocalMotion = staticCompositionLocalOf { WonderMotion.FULL }
 val LocalMotionPreference = staticCompositionLocalOf<(WonderMotion) -> Unit> { {} }
 val LocalDarkPreference = staticCompositionLocalOf<(Boolean) -> Unit> { {} }
 val LocalIsDark = staticCompositionLocalOf { false }
+/** False outside [WonderApp]: what is drawn there has to bring the theme along itself, or it comes out light and purple. */
+val LocalThemed = staticCompositionLocalOf { false }
 
 @Composable
 fun AppFrame(app: AppInfo, transparentBackground: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
