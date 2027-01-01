@@ -251,4 +251,14 @@ class MonitorDaemonTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    # Each test has a daemon of its own, so they run side by side.
+    import sys
+    if len(sys.argv) > 1:
+        unittest.main(verbosity=2)
+    names = unittest.defaultTestLoader.getTestCaseNames(MonitorDaemonTest)
+    runs = [(n, subprocess.Popen([sys.executable, __file__, "MonitorDaemonTest." + n], stderr=subprocess.PIPE, text=True)) for n in names]
+    bad = 0
+    for n, p in runs:
+        out = p.communicate()[1]; bad += p.returncode != 0
+        print("ok  " if p.returncode == 0 else "FAIL", n, "" if p.returncode == 0 else "\n" + out)
+    sys.exit(bad)

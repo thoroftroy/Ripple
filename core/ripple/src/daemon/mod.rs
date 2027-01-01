@@ -4,6 +4,7 @@ pub mod going;
 pub mod monitor;
 pub mod nap;
 
+pub mod filejobs;
 pub mod files;
 pub mod folder;
 pub mod handover;
@@ -13,6 +14,7 @@ pub mod server;
 pub mod session;
 pub mod stats;
 pub mod update;
+pub mod wifi;
 pub mod wm;
 
 use crate::doorbell::DoorbellInfo;
@@ -58,6 +60,8 @@ pub struct Config {
     /// While asleep, wake every this many minutes to ask the doorbell relay whether a phone wants the computer awake
     /// (needs `ripple wake-setup` once). 0 = no check-ins. Each sleep from the phone can choose its own; the last choice is kept here.
     pub checkin_minutes: u64,
+    /// Tell the phones whenever Claude or OpenCode finishes or asks something, in any session.
+    pub tell_when_done: bool,
 }
 
 impl Default for Config {
@@ -80,6 +84,7 @@ impl Default for Config {
             clipboard_sync: true,
             remote_desktop: true,
             checkin_minutes: 0,
+            tell_when_done: true,
         }
     }
 }
@@ -470,15 +475,16 @@ pub async fn run() -> Result<()> {
     server::serve_unix(d.clone(), &sock).await?;
     reach::start(d.clone()).await;
     going::start(d.clone(), before.is_some());
+    tokio::spawn(monitor::tell_always(d.clone()));
     // Background upkeep: quiet-session notifications.
     let me = d.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            let secs = me.cfg.read().unwrap().notify_quiet_secs;
+            let (secs, agents) = { let c = me.cfg.read().unwrap(); (c.notify_quiet_secs, c.tell_when_done) };
             let list: Vec<Arc<Session>> = me.sessions.lock().unwrap().values().cloned().collect();
             for s in list {
-                s.check_quiet(secs);
+                s.check_quiet(secs, agents);
             }
             me.save_sessions();
         }

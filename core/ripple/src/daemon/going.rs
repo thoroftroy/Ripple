@@ -45,6 +45,7 @@ async fn goodbye(d: &Arc<Daemon>, why: &str) {
     // Check-in sleep wakes and sleeps again many times: once is enough.
     if LEFT.load(Ordering::SeqCst) != 0 { return; }
     *WHY.lock().unwrap() = why.to_string();
+    if why == "sleep" { super::wifi::before_sleep(); }
     LEFT.store(crate::util::now_secs(), Ordering::SeqCst);
     let at = crate::util::now_secs();
     eprintln!("ripple: telling phones: {why}");
@@ -58,6 +59,7 @@ async fn goodbye(d: &Arc<Daemon>, why: &str) {
 
 fn back(d: &Arc<Daemon>) {
     LEFT.store(0, Ordering::SeqCst);
+    super::wifi::after_sleep();
     let d = d.clone();
     let from = d.id.fingerprint();
     // The network needs a moment after waking up.

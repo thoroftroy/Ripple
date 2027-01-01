@@ -37,6 +37,7 @@ Usage:
                               sleep now; --every: wake briefly every MIN minutes to see whether
                               a phone asked it to wake up; --for: wake up for good after MIN minutes
   ripple wake-setup           let the computer check in while asleep, so phones can wake it
+  ripple wifi-setup           restart the Wi-Fi driver around sleep, for cards that can hang (MediaTek)
                               from any network (asks for your password once)
   ripple daemon               run the background service in the foreground
   ripple update               install the newest Linux release from GitHub
@@ -158,6 +159,7 @@ async fn run(args: Vec<String>) -> Result<i32> {
         "status" => status_cmd().await,
         "config" => config_cmd(rest).await,
         "wake-setup" => wake_setup(),
+        "wifi-setup" => wifi_setup(),
         "sleep" => {
             let mut r = json!({"op": "power", "action": "sleep"});
             let mut it = rest.iter();
@@ -677,6 +679,22 @@ fn wake_setup() -> Result<i32> {
     }
     println!("Done. When you put this computer to sleep from the phone, you can now choose to have it wake up after a set");
     println!("time, or check in every few minutes so Wake works from any network.");
+    Ok(0)
+}
+
+/// Restarts the Wi-Fi driver around sleep, on computers whose card needs it.
+fn wifi_setup() -> Result<i32> {
+    use ripple::daemon::wifi;
+    let Some(driver) = wifi::driver() else { println!("This computer's Wi-Fi card doesn't need this. Nothing was changed."); return Ok(0) };
+    let unit = wifi::unit(&driver);
+    if std::fs::read_to_string(wifi::UNIT).is_ok_and(|u| u == unit) { println!("Already set up: the Wi-Fi driver ({driver}) restarts around sleep."); return Ok(0); }
+    println!("Wi-Fi cards that use {driver} sometimes don't start again after sleep. This adds a small system service");
+    println!("({}) that stops the driver before sleep and starts it again afterwards.", wifi::UNIT);
+    println!("Wi-Fi is not interrupted now. sudo will ask for your password.");
+    let script = format!("printf '%s' \"$1\" > {u} && systemctl daemon-reload && systemctl enable ripple-wifi-sleep.service", u = wifi::UNIT);
+    let ok = std::process::Command::new("sudo").args(["sh", "-c", &script, "sh", &unit]).status().map(|s| s.success()).unwrap_or(false);
+    if !ok { bail!("setup didn't finish"); }
+    println!("Done. It counts from the next sleep on.");
     Ok(0)
 }
 

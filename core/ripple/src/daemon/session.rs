@@ -162,6 +162,13 @@ pub fn unsent(screen: &vt100::Screen) -> Option<bool> {
     let (rows, cols) = (rows.get(), cols.get());
     let at = |r: u16, c: u16| screen.cell(r, c).map(|x| x.contents()).unwrap_or("");
     let rule = |r: u16| (0..cols).filter(|&c| at(r, c) == "─").count() >= 5;
+    // OpenCode: a bar on the left, the words, then a line with the agent and model, and a row that starts with ╹.
+    if let Some((foot, bar)) = (0..rows).rev().find_map(|r| (0..cols).find(|&c| !at(r, c).trim().is_empty()).filter(|&c| at(r, c) == "╹").map(|c| (r, c))) {
+        let top = (0..foot).rev().find(|&r| at(r, bar) != "┃").map_or(0, |r| r + 1);
+        let rows: Vec<String> = (top..foot).map(|r| (bar + 1..cols).map(|c| { let x = at(r, c); if x.is_empty() { " " } else { x } }).collect::<String>().trim().to_string()).collect();
+        let words = rows.iter().rposition(|l| !l.is_empty()).map_or(&rows[..0], |last| &rows[..last]);
+        return Some(words.iter().any(|l| !l.is_empty() && !l.starts_with("Ask anything")));
+    }
     let end = (0..rows).rev().find(|&r| rule(r))?;
     let top = (0..end).rev().find(|&r| rule(r)).map_or(0, |r| r + 1);
     // A message of several lines has the sign on its first line only.
@@ -456,10 +463,12 @@ impl Session {
 
     /// Called every few seconds: reports a session that was busy for a while and has gone quiet
     /// (a long command finished, or a program is waiting for an answer).
-    pub fn check_quiet(&self, quiet_secs: u64) {
+    pub fn check_quiet(&self, quiet_secs: u64, agents: bool) {
         if quiet_secs == 0 {
             return;
         }
+        // Claude and OpenCode are told about in words, when they are really finished (see monitor.rs).
+        if agents && super::monitor::assistant(&self.foreground().0).is_some() { return; }
         let fire = {
             let mut inner = self.inner.lock().unwrap();
             let now = std::time::Instant::now();
@@ -741,6 +750,18 @@ mod tests {
         let mut shell = vt100::Parser::new(std::num::NonZeroU16::new(5).unwrap(), std::num::NonZeroU16::new(40).unwrap(), 0);
         shell.process(b"~> ls");
         assert_eq!(unsent(shell.screen()), None);
+    }
+
+    #[test]
+    fn unsent_text_in_opencode() {
+        let see = |inside: &str| {
+            let mut p = vt100::Parser::new(std::num::NonZeroU16::new(12).unwrap(), std::num::NonZeroU16::new(60).unwrap(), 0);
+            p.process(format!("  ┃  hello\r\n\r\n     answer\r\n\r\n  ┃\r\n  ┃  {inside}\r\n  ┃\r\n  ┃  Build · Model\r\n  ╹▀▀▀▀▀▀▀▀\r\n  ~/p   ctrl+p commands").as_bytes());
+            unsent(p.screen())
+        };
+        assert_eq!(see(""), Some(false));
+        assert_eq!(see("Ask anything… \"Fix broken tests\""), Some(false));
+        assert_eq!(see("a draft"), Some(true));
     }
 
     #[test]

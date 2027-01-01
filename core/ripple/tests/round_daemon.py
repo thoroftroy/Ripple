@@ -156,8 +156,47 @@ def phones_hear_about_sleep_and_shutdown():
         if d: d.stop()
         login.kill(); bus.kill()
 
+def news(w, secs):
+    """What phones are told in that time, or the first thing said."""
+    end = time.time() + secs
+    while time.time() < end:
+        w.settimeout(max(.1, end - time.time()))
+        try: e = recv(w)
+        except (TimeoutError, socket.timeout): return None
+        if isinstance(e, dict) and e.get("event") == "attention": return e
+
+def tells_without_being_asked():
+    f = Fake()
+    try:
+        w = f.d.open(op="watch"); recv(w)
+        assert news(w, 8) is None, "said something though nothing was done"
+        for n in range(2):
+            f.type("do it"); time.sleep(.5); f.type("\r"); e = news(w, 25)
+            assert e and e["session"] == f.id and e["text"] == "Claude is finished. Done.", e
+        assert news(w, 9) is None, "said it twice"
+        # Switched off: silent. With a monitor for this session as well: still said once.
+        f.d.ask(op="monitor_tell_all", on=False); f.type("do it"); time.sleep(.5); f.type("\r"); assert news(w, 12) is None
+        f.d.ask(op="monitor_tell_all", on=True); f.d.ask(op="monitor_start", mode="claude", condition="all", action="notify", sessions=[f.id], repeat=True)
+        for n in range(2):
+            f.type("do it"); time.sleep(.5); f.type("\r"); assert news(w, 25), "the monitor didn't say it"
+            assert news(w, 7) is None, "said it twice"
+    finally: f.d.stop()
+
+def moves_and_zips_many():
+    d = Daemon()
+    try:
+        h = d.root / "home"; (h / "a/deep").mkdir(parents=True); (h / "to").mkdir(); (h / "a/deep/x.txt").write_text("x"); (h / "b.txt").write_text("b")
+        def job(**r):
+            j = d.ask(op="file_job", **r); assert j.get("ok"), j
+            return until(lambda: (lambda s: s if s["finished"] else None)(d.ask(op="file_job_state", job=j["job"])))
+        r = job(kind="mv", paths=["~/a", "~/b.txt"], to="~/to"); assert "failed" not in r and (h / "to/a/deep/x.txt").exists() and not (h / "a").exists(), r
+        r = job(kind="zip", paths=[str(h / "to/a"), str(h / "to/b.txt")], to=str(h / "all.zip")); assert r["made"] == [str(h / "all.zip")], r
+        r = job(kind="unzip", paths=["~/all.zip"], to="~"); assert (h / "all/a/deep/x.txt").read_text() == "x", r
+        assert "error" in d.ask(op="file_job", kind="mv", paths=["~/not there"], to="~/to"); assert "error" in d.ask(op="file_job_state", job=999)
+    finally: d.stop()
+
 if __name__ == "__main__":
-    tests = [ended_stay_ended, never_types_over_a_person, waits_for_background_and_lost_enter, phones_hear_about_sleep_and_shutdown]
+    tests = [tells_without_being_asked, moves_and_zips_many, ended_stay_ended, never_types_over_a_person, waits_for_background_and_lost_enter, phones_hear_about_sleep_and_shutdown]
     bad = 0
     with ThreadPoolExecutor() as ex:
         for t, r in [(t, ex.submit(t)) for t in tests]:

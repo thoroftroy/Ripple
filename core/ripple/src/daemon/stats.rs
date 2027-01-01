@@ -216,6 +216,18 @@ fn arm_wake_on_lan() -> Vec<String> {
             continue;
         }
         let profile = con.lines().find_map(|l| { let f: Vec<&str> = l.split(':').collect(); (f.len() >= 2 && f[1] == name).then(|| f[0].to_string()) });
+        // This card may not survive sleep when it has to listen for a wake-up; an earlier Ripple asked it to, so that is taken back.
+        if wireless && super::wifi::fragile(&name).is_some() {
+            if let Some(pr) = &profile {
+                let set = std::process::Command::new("nmcli").args(["-g", "802-11-wireless.wake-on-wlan", "connection", "show", pr]).output().map(|o| String::from_utf8_lossy(&o.stdout).contains("magic")).unwrap_or(false);
+                if set && std::process::Command::new("nmcli").args(["connection", "modify", pr, "802-11-wireless.wake-on-wlan", "0"]).status().is_ok_and(|s| s.success()) {
+                    let _ = std::process::Command::new("nmcli").args(["device", "reapply", &name]).status();
+                }
+            }
+            notes.push(if super::wifi::protected() { format!("{name} (Wi-Fi): restarts after sleep, can't wake the computer") }
+                else { format!("{name} (Wi-Fi): this card can stop working after sleep. Run `ripple wifi-setup` once on the computer to make that less likely") });
+            continue;
+        }
         let mut armed = false;
         if let Some(pr) = &profile {
             let key = if wireless { "802-11-wireless.wake-on-wlan" } else { "802-3-ethernet.wake-on-lan" };

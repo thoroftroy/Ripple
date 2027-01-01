@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 const SETTLE: Duration = Duration::from_secs(20);
 const COUNTDOWN: Duration = Duration::from_secs(30);
+/// Only telling someone is harmless when it is wrong, so it waits less than an action does.
+const TELL_SETTLE: Duration = Duration::from_secs(6);
+/// A question stays on the screen; an odd picture between two others does not.
+const ASK_SETTLE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub struct Monitors {
@@ -28,9 +32,49 @@ enum ClaudeState {
     Unknown,
 }
 
+/// What people call the assistant that runs as `program`, or None when it is something else.
+pub fn assistant(program: &str) -> Option<&'static str> {
+    match program {
+        "claude" | "claude-code" => Some("Claude"),
+        p if p == "opencode" || p == "opencode2" || p == ".opencode" => Some("OpenCode"),
+        _ => None,
+    }
+}
+
+/// OpenCode: its box ends in a row that starts with ╹, and the line under that says "esc interrupt" while it works. A question or a request
+/// for permission takes the place of the box.
+fn opencode_state(text: &str) -> ClaudeState {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let tail = lines[lines.len().saturating_sub(14)..].join("\n").to_lowercase();
+    let Some(end) = lines.iter().rposition(|l| l.trim_start().starts_with('╹')) else { return ClaudeState::Unknown };
+    // A question drawn below an older box counts, one further up was answered.
+    let below = lines[end + 1..].join(" ").to_lowercase();
+    if below.contains("permission required") || below.contains("esc dismiss") { return ClaudeState::Unknown; }
+    if below.contains("interrupt") {
+        if tail.contains("retrying") && (tail.contains("limit") || tail.contains("quota")) { return ClaudeState::LimitAuto; }
+        return ClaudeState::Working;
+    }
+    if tail.contains("usage limit") || tail.contains("usage_limit") || tail.contains("limit reached") || tail.contains("limit_exceeded") || tail.contains("quota exceeded") { return ClaudeState::Limit; }
+    if below.contains("commands") || below.contains("agents") { return ClaudeState::Ready; }
+    ClaudeState::Unknown
+}
+
+/// A line Claude Code itself writes when a turn broke off. Its own words may well mention an error or a permission; those don't count.
+fn broke_off(line: &str) -> bool {
+    let t = line.trim().trim_start_matches(['⎿', '●', '⏺', '│', '✗', '\u{a0}', ' ']).to_lowercase();
+    t.starts_with("interrupted") || t.starts_with("api error") || t.starts_with("error:") || t.starts_with("request failed") || t.starts_with("[request interrupted")
+}
+
+/// A choice to make: "❯ 1. Yes" with the other answers under it.
+fn choosing(line: &str) -> bool {
+    line.trim_start_matches(['│', ' ']).strip_prefix('❯').is_some_and(|l| { let l = l.trim_start_matches([' ', '\u{a0}']); l.starts_with("1. ") || l.starts_with("2. ") || l.starts_with("3. ") })
+}
+
 fn claude_state(text: &str, program: &str) -> ClaudeState {
-    if !matches!(program, "claude" | "claude-code") {
-        return ClaudeState::Unknown;
+    match assistant(program) {
+        Some("OpenCode") => return opencode_state(text),
+        Some(_) => {}
+        None => return ClaudeState::Unknown,
     }
     let lines: Vec<&str> = text.lines().collect();
     let visible = &lines[lines.len().saturating_sub(14)..];
@@ -76,10 +120,11 @@ fn claude_state(text: &str, program: &str) -> ClaudeState {
     if prompt && !status.contains("esc to cancel") && works_in_background(&status) {
         return ClaudeState::Background;
     }
-    if ["permission", "approve", "do you want to", "press enter to continue",
-        "interrupted", "error", "failed", "esc to cancel", "retrying",
-        "agent running", "agents running"]
-        .iter().any(|s| footer.contains(s))
+    // Only what belongs to the program counts, not the answer above the box: that often says "error", "failed" or "permission", and every
+    // such answer was taken for a question, so it was never reported as finished.
+    if ["esc to cancel", "press enter to continue", "interrupted", "retrying", "agent running", "agents running"].iter().any(|s| status.contains(s))
+        || visible.iter().any(|l| choosing(l))
+        || visible[..status_start].iter().rev().filter(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('❯') && !t.chars().all(|c| c == '─') }).take(2).any(|l| broke_off(l))
     {
         return ClaudeState::Unknown;
     }
@@ -110,7 +155,7 @@ fn hands_off_time() -> Duration {
 /// asking. None when it isn't running Claude.
 fn state_word(s: &Session) -> Option<&'static str> {
     let (program, _) = s.foreground();
-    if !matches!(program.as_str(), "claude" | "claude-code") { return None; }
+    assistant(&program)?;
     Some(match claude_state(&s.peek(), &program) {
         ClaudeState::Working => "working",
         ClaudeState::Ready if s.has_draft() || s.hands_off().0 < Duration::from_secs(5) => "typing",
@@ -125,8 +170,81 @@ fn state_word(s: &Session) -> Option<&'static str> {
 pub fn overview(d: &Daemon) -> Value {
     let mut v = d.monitors.list();
     let sessions: Vec<_> = d.sessions.lock().unwrap().values().cloned().collect();
+    v["agents"] = json!(sessions.iter().filter_map(|s| Some((s.id.to_string(), json!(assistant(&s.foreground().0)?)))).collect::<serde_json::Map<_, _>>());
+    v["tell_all"] = json!(d.cfg.read().unwrap().tell_when_done);
     v["states"] = json!(sessions.iter().filter_map(|s| Some((s.id.to_string(), json!(state_word(s)?)))).collect::<serde_json::Map<_, _>>());
     v
+}
+
+/// The last thing it said, for the notification.
+fn last_line(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let rule = |l: &str| l.chars().filter(|c| *c == '─').count() >= 5;
+    let end = match lines.iter().rposition(|l| l.trim_start().starts_with('╹')) {
+        // OpenCode: above its box, which is drawn with a bar on the left.
+        Some(e) => lines[..e].iter().rposition(|l| !l.trim_start().starts_with('┃')).map_or(0, |i| i + 1),
+        None => { let e = lines.iter().rposition(|l| rule(l))?; lines[..e].iter().rposition(|l| rule(l))? }
+    };
+    lines[..end].iter().rev().map(|l| l.trim().trim_start_matches(['●', '⏺', '⎿', ' ']).trim())
+        .find(|l| l.chars().filter(|c| c.is_alphabetic()).count() >= 3 && !l.starts_with(['┃', '▣', '✻', '✳', '✽', '✢', '※']) && !(l.contains(" · ") && l.ends_with('s')))
+        .map(|l| l.chars().take(180).collect())
+}
+
+fn tell(d: &Daemon, s: &Session, program: &str, what: &str) {
+    let who = assistant(program).unwrap_or("The session");
+    let more = if what.contains("finished") { last_line(&s.peek()).map(|l| format!(". {l}")).unwrap_or_default() } else { String::new() };
+    let _ = d.events.send(json!({"event": "attention", "session": s.id, "name": s.display_name(), "text": format!("{who} {what}{more}"), "kind": "message"}));
+}
+
+/// Tells the phones whenever Claude or OpenCode finishes or asks something, in any session, without anything having to be set up first.
+pub async fn tell_always(d: Arc<Daemon>) {
+    #[derive(Default)]
+    struct Seen { busy: bool, ready: Option<Instant>, asking: Option<Instant>, asked: bool, background: Option<Instant> }
+    let mut seen: std::collections::HashMap<u32, Seen> = Default::default();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if !d.cfg.read().unwrap().tell_when_done { seen.clear(); continue; }
+        let sessions: Vec<_> = d.sessions.lock().unwrap().values().cloned().collect();
+        seen.retain(|id, _| sessions.iter().any(|s| s.id == *id));
+        // A session with a monitor of its own: that one says when it is finished (or carries on by itself).
+        let own: HashSet<u64> = d.monitors.items.lock().unwrap().values()
+            .filter(|i| i["status"] == "watching" && i["mode"] == "claude" && (i["action"] == "notify" || i["action"] == "nudge"))
+            .flat_map(|i| i["sessions"].as_array().cloned().unwrap_or_default()).filter_map(|s| s["id"].as_u64()).collect();
+        for s in &sessions {
+            let (program, _) = s.foreground();
+            if assistant(&program).is_none() { seen.remove(&s.id); continue; }
+            let e = seen.entry(s.id).or_default();
+            let mut kind = claude_state(&s.peek(), &program);
+            if kind == ClaudeState::Background {
+                if e.background.get_or_insert_with(Instant::now).elapsed() >= BACKGROUND { kind = ClaudeState::Ready; }
+            } else { e.background = None; }
+            match kind {
+                ClaudeState::Working | ClaudeState::Background => { e.busy = true; e.ready = None; e.asking = None; e.asked = false; }
+                ClaudeState::Ready => {
+                    e.asking = None;
+                    if !e.busy { continue; }
+                    // Somebody is at it: they can see for themselves.
+                    if s.has_draft() || s.hands_off().0 < Duration::from_secs(3) { e.ready = None; if s.has_draft() { e.busy = false; } continue; }
+                    if e.ready.get_or_insert_with(Instant::now).elapsed() >= TELL_SETTLE {
+                        e.busy = false; e.ready = None;
+                        if !own.contains(&(s.id as u64)) { tell(&d, s, &program, "is finished"); }
+                    }
+                }
+                ClaudeState::Limit | ClaudeState::LimitAuto => {
+                    e.ready = None; e.asking = None;
+                    if e.busy && !own.contains(&(s.id as u64)) { tell(&d, s, &program, "is at a usage limit"); }
+                    e.busy = false;
+                }
+                ClaudeState::Unknown => {
+                    e.ready = None;
+                    if e.busy && !e.asked && e.asking.get_or_insert_with(Instant::now).elapsed() >= ASK_SETTLE {
+                        e.asked = true;
+                        tell(&d, s, &program, "needs an answer from you");
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct Watched {
@@ -344,6 +462,9 @@ impl Monitors {
         let action = action.to_owned();
         let condition = condition.to_owned();
         let command = command.to_owned();
+        // "Tell me" goes on until it is turned off, when the phone asks for that (older ones expect it to end after one).
+        let repeat = action == "notify" && mode == "claude" && req["repeat"].as_bool() == Some(true);
+        if repeat { if let Some(i) = d.monitors.items.lock().unwrap().get_mut(&id) { i["repeat"] = json!(true); } }
         tokio::spawn(async move {
             let mut deadline: Option<Instant> = None;
             loop {
@@ -372,12 +493,13 @@ impl Monitors {
                         } else { watched.background_since = None; }
                         match kind {
                             ClaudeState::Working => {
-                                watched.busy = true; watched.ready_since = None; watched.done = false;
+                                watched.busy = true; watched.ready_since = None; watched.done = false; watched.unknown_since = None; watched.told_draft = false;
                                 watched.limit = None; watched.label = "Working".into();
                             }
                             ClaudeState::Ready if watched.busy => {
+                                watched.unknown_since = None;
                                 let since = *watched.ready_since.get_or_insert_with(Instant::now);
-                                watched.done = since.elapsed() >= SETTLE;
+                                watched.done = since.elapsed() >= if action == "notify" { TELL_SETTLE } else { SETTLE };
                                 watched.label = if watched.done { "Response appears finished" } else { "Checking response" }.into();
                             }
                             ClaudeState::Background => {
@@ -394,9 +516,19 @@ impl Monitors {
                                 }
                                 watched.limit = Some(kind);
                             }
-                            _ => {
-                                watched.busy = false; watched.ready_since = None; watched.done = false; watched.limit = None;
-                                watched.label = "Waiting or unknown".into();
+                            ClaudeState::Ready => {
+                                watched.ready_since = None; watched.done = false; watched.limit = None; watched.unknown_since = None;
+                                watched.label = "At its prompt, waiting to see it work".into();
+                            }
+                            ClaudeState::Unknown => {
+                                // A question in the middle of its work: it is still the same piece of work afterwards.
+                                watched.ready_since = None; watched.done = false; watched.limit = None;
+                                watched.label = "Waiting for an answer".into();
+                                let since = *watched.unknown_since.get_or_insert_with(Instant::now);
+                                if action == "notify" && watched.busy && !watched.told_draft && since.elapsed() >= ASK_SETTLE && assistant(&program).is_some() {
+                                    watched.told_draft = true;
+                                    tell(&d, &watched.session, &program, "needs an answer from you");
+                                }
                             }
                         }
                     }
@@ -410,8 +542,18 @@ impl Monitors {
                 let due = deadline.is_some_and(|t| Instant::now() >= t);
                 let remaining = deadline.map(|t| t.saturating_duration_since(Instant::now()).as_secs());
                 // The transition to "running" and cancellation take the same lock.
-                if !d.monitors.update(id, if due { "running" } else if deadline.is_some() { "countdown" } else { "watching" }, &subjects, remaining) {
+                if !d.monitors.update(id, if due && !repeat { "running" } else if deadline.is_some() { "countdown" } else { "watching" }, &subjects, remaining) {
                     break;
+                }
+                if due && repeat {
+                    for w in subjects.iter_mut().filter(|w| w.done) {
+                        let (program, _) = w.session.foreground();
+                        tell(&d, &w.session, &program, "is finished");
+                        w.busy = false; w.done = false; w.ready_since = None;
+                    }
+                    deadline = None;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
                 }
                 if due {
                     let names = subjects.iter().filter(|s| s.done).map(|s| s.session.display_name()).collect::<Vec<_>>().join(", ");
@@ -546,7 +688,7 @@ async fn run_nudge(d: Arc<Daemon>, id: u64, mut subjects: Vec<Watched>) {
                                 w.stalls += 1; w.awaiting = None; w.busy = true; w.ready_since = None;
                                 if w.stalls >= 3 {
                                     // Only this session stops; the others carry on.
-                                    w.done = true; w.label = format!("Stopped: Claude did not react to {} messages in a row", w.stalls);
+                                    w.done = true; w.label = format!("Stopped: it did not react to {} messages in a row", w.stalls);
                                     say(format!("{}: {}", w.session.display_name(), w.label));
                                     continue;
                                 }
@@ -558,7 +700,7 @@ async fn run_nudge(d: Arc<Daemon>, id: u64, mut subjects: Vec<Watched>) {
                     if !phrase.is_empty() && w.busy && waited >= Duration::from_secs(3) {
                         let now = count_phrase(&text, &phrase);
                         if now > w.base_phrase {
-                            w.done = true; w.label = "Claude said it is truly finished".into();
+                            w.done = true; w.label = "It said it is truly finished".into();
                             say(format!("{}: {}", w.session.display_name(), w.label));
                             continue;
                         }
@@ -670,5 +812,31 @@ mod tests {
         assert_eq!(claude_state(&format!("{ready} · ← 2 agents"), "claude"), ClaudeState::Background);
         assert_eq!(claude_state(&format!("{ready} · 1 shell · esc to interrupt"), "claude"), ClaudeState::Working);
         assert_eq!(claude_state(&format!("{ready} · ← for agents"), "claude"), ClaudeState::Ready);
+        // Its own words are not a state: answers that talk about errors and permissions are finished answers.
+        assert_eq!(claude_state(&format!("● I fixed the error that made the permission check fail.\n  Two tests failed before, none do now. Do you want to release it?\n{ready}"), "claude"), ClaudeState::Ready);
+        assert_eq!(claude_state(&format!("● Error: handling now retries\n  It was interrupted by approval prompts.\n\n✻ Brewed for 2m\n\n{ready}"), "claude"), ClaudeState::Ready);
+        assert_eq!(claude_state(&format!("  ⎿  API Error: 500 overloaded\n\n{ready}"), "claude"), ClaudeState::Unknown);
+        assert_eq!(claude_state("────────\n Bash command\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend", "claude"), ClaudeState::Unknown);
+    }
+
+    const OC_BOX: &str = "  ┃\n  ┃\n  ┃\n  ┃  Build · Big Model Somewhere\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n";
+
+    #[test]
+    fn opencode_screens() {
+        let done = format!(" • Title +\n  ┃\n  ┃  hello\n  ┃\n\n     All done, the error is gone.\n\n     Build · Big Model · 7.1s\n\n{OC_BOX}  /home/me/proj        shift+tab agents  ctrl+p commands\n");
+        assert_eq!(claude_state(&done, "opencode"), ClaudeState::Ready);
+        assert_eq!(claude_state(&done, "fish"), ClaudeState::Unknown);
+        assert_eq!(last_line(&done).as_deref(), Some("All done, the error is gone."));
+        let busy = format!("     Hello there,\n\n{OC_BOX}   ■■⬝⬝⬝⬝⬝⬝ esc interrupt        shift+tab agents  ctrl+p commands\n");
+        assert_eq!(claude_state(&busy, "opencode"), ClaudeState::Working);
+        let ask = "  ┃\n  ┃  RUNIT please\n  ┃\n  ┃  △ Permission required\n  ┃\n  ┃  $ touch hello\n  ┃\n  ┃   Allow once   Always allow   Reject    ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃\n";
+        assert_eq!(claude_state(ask, "opencode"), ClaudeState::Unknown);
+        assert_eq!(claude_state(&format!("     Error: usage limit reached\n\n{OC_BOX}  ~/p   ctrl+p commands"), "opencode"), ClaudeState::Limit);
+    }
+
+    #[test]
+    fn says_what_claude_said_last() {
+        let s = "● Everything builds.\n\n  All 12 tests pass.\n\n✻ Worked for 3m 20s\n\n────────\n❯ \n────────\n⏵⏵ auto mode on (shift+tab to cycle)";
+        assert_eq!(last_line(s).as_deref(), Some("All 12 tests pass."));
     }
 }

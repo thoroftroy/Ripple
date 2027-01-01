@@ -110,6 +110,11 @@ where
         "sessions" => json!({"sessions": d.list_sessions()}),
         "monitor_list" => super::monitor::overview(&d),
         "monitor_start" => super::monitor::Monitors::start(&d, &req),
+        "monitor_tell_all" => {
+            d.cfg.write().unwrap().tell_when_done = req["on"].as_bool().unwrap_or(true);
+            let _ = d.save_config();
+            json!({"ok": true})
+        }
         "monitor_edit" => d.monitors.edit(&req),
         "monitor_cancel" => d.monitors.cancel(req["id"].as_u64().unwrap_or(0)),
         "set_env" => {
@@ -230,6 +235,8 @@ where
             Ok(v) => v,
             Err(e) => err(e.to_string()),
         },
+        "file_job" => super::filejobs::start(&req).unwrap_or_else(|e| err(e.to_string())),
+        "file_job_state" => super::filejobs::state(&req).unwrap_or_else(|e| err(e.to_string())),
         "sync_tree" | "sync_rm" | "find_dirs" | "find" => match super::folder::simple(&op, &req).await {
             Ok(v) => v,
             Err(e) => err(e.to_string()),

@@ -24,6 +24,7 @@ socket2 = "0.6.5"
 tokio = { version = "1.54.1", features = ["full"] }
 ureq = "3.5.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 igd-next = { version = "0.18.0", features = ["aio_tokio"] }
