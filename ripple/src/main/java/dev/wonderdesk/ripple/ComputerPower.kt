@@ -92,7 +92,7 @@ fun UsageStrip(u: Usage, onClick: () -> Unit) {
 }
 
 /** What the usage strip shows: figures, or a note that the computer's Ripple is too old to report them. */
-data class UsageState(val usage: Usage? = null, val old: Boolean = false)
+data class UsageState(val usage: Usage? = null, val old: Boolean = false, val error: String? = null)
 
 /** Turns a failed request into something a person can act on. */
 fun friendlyError(e: String?, computer: String): String =
@@ -108,8 +108,8 @@ fun rememberUsage(link: Link, connected: Boolean, enabled: Boolean): State<Usage
         if (!connected || !enabled || !resumed) return@LaunchedEffect
         while (isActive) {
             val r = withContext(Dispatchers.IO) { runCatching { link.request(JSONObject().put("op", "stats")) } }
-            r.onSuccess { o -> usage.value = if (o.has("error")) UsageState(old = o.optString("error").startsWith("unknown request")) else UsageState(Usage.from(o)) }
-            r.onFailure { e -> if (e.message?.startsWith("unknown request") == true) usage.value = UsageState(old = true) }
+            r.onSuccess { o -> usage.value = if (o.has("error")) o.optString("error").let { e -> UsageState(old = e.startsWith("unknown request"), error = e) } else UsageState(Usage.from(o)) }
+            r.onFailure { e -> if (e.message?.startsWith("unknown request") == true) usage.value = UsageState(old = true) else if (usage.value.usage == null) usage.value = UsageState(error = e.message ?: "The computer didn't answer") }
             delay(3000)
         }
     }
@@ -117,12 +117,14 @@ fun rememberUsage(link: Link, connected: Boolean, enabled: Boolean): State<Usage
 }
 
 @Composable
-fun UsageDialog(computerName: String, u: Usage, onDismiss: () -> Unit) {
+fun UsageDialog(computerName: String, state: UsageState, onDismiss: () -> Unit) {
     WonderDialog(
         onDismissRequest = onDismiss,
         title = { Text(computerName) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val u = state.usage
+            if (u == null) { if (state.old || state.error != null) Text(if (state.old) friendlyError("unknown request", computerName) else state.error.orEmpty()) else LoadingStatus("Reading $computerName…", Modifier.fillMaxWidth()) }
+            else Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 fun row(k: String, v: String) = k to v
                 listOfNotNull(
                     row("Processor", "${u.cpu}% of ${u.cores} cores"),

@@ -70,6 +70,12 @@ fn choosing(line: &str) -> bool {
     line.trim_start_matches(['│', ' ']).strip_prefix('❯').is_some_and(|l| { let l = l.trim_start_matches([' ', '\u{a0}']); l.starts_with("1. ") || l.starts_with("2. ") || l.starts_with("3. ") })
 }
 
+/// A question on the screen that nobody could take for anything else.
+fn asks(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(16)..].iter().any(|l| choosing(l) || l.contains("△ Permission required"))
+}
+
 fn claude_state(text: &str, program: &str) -> ClaudeState {
     match assistant(program) {
         Some("OpenCode") => return opencode_state(text),
@@ -199,7 +205,7 @@ fn tell(d: &Daemon, s: &Session, program: &str, what: &str) {
 /// Tells the phones whenever Claude or OpenCode finishes or asks something, in any session, without anything having to be set up first.
 pub async fn tell_always(d: Arc<Daemon>) {
     #[derive(Default)]
-    struct Seen { busy: bool, ready: Option<Instant>, asking: Option<Instant>, asked: bool, background: Option<Instant> }
+    struct Seen { busy: bool, ready: Option<Instant>, asking: Option<Instant>, asked: bool, met: bool, background: Option<Instant> }
     let mut seen: std::collections::HashMap<u32, Seen> = Default::default();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -214,14 +220,15 @@ pub async fn tell_always(d: Arc<Daemon>) {
             let (program, _) = s.foreground();
             if assistant(&program).is_none() { seen.remove(&s.id); continue; }
             let e = seen.entry(s.id).or_default();
-            let mut kind = claude_state(&s.peek(), &program);
+            let text = s.peek();
+            let mut kind = claude_state(&text, &program);
             if kind == ClaudeState::Background {
                 if e.background.get_or_insert_with(Instant::now).elapsed() >= BACKGROUND { kind = ClaudeState::Ready; }
             } else { e.background = None; }
             match kind {
                 ClaudeState::Working | ClaudeState::Background => { e.busy = true; e.ready = None; e.asking = None; e.asked = false; }
                 ClaudeState::Ready => {
-                    e.asking = None;
+                    e.asking = None; e.asked = false; e.met = true;
                     if !e.busy { continue; }
                     // Somebody is at it: they can see for themselves.
                     if s.has_draft() || s.hands_off().0 < Duration::from_secs(3) { e.ready = None; if s.has_draft() { e.busy = false; } continue; }
@@ -237,8 +244,9 @@ pub async fn tell_always(d: Arc<Daemon>) {
                 }
                 ClaudeState::Unknown => {
                     e.ready = None;
-                    if e.busy && !e.asked && e.asking.get_or_insert_with(Instant::now).elapsed() >= ASK_SETTLE {
-                        e.asked = true;
+                    // Quick work can come and go between two looks, so a plain question counts without having seen any.
+                    if (e.busy || e.met && asks(&text)) && !e.asked && e.asking.get_or_insert_with(Instant::now).elapsed() >= ASK_SETTLE {
+                        e.asked = true; e.busy = true;
                         tell(&d, s, &program, "needs an answer from you");
                     }
                 }

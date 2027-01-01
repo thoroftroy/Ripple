@@ -43,13 +43,13 @@ private val COMMAND_TINT = Color(0xFF2E9E44)
 private val SLEEP_TINT = Color(0xFF5B5FD6)
 private val NOTIFY_TINT = Color(0xFF1E7FE8)
 
-/** One session running Claude, what it is doing and what happens when it stops. */
-private class Watch(val session: SessionInfo, val state: String, val done: JSONObject?, val keep: JSONObject?) {
+/** One session running Claude or OpenCode (`who`), what it is doing and what happens when it stops. */
+private class Watch(val session: SessionInfo, val who: String, val state: String, val done: JSONObject?, val keep: JSONObject?) {
     val label = (keep ?: done)?.optJSONArray("sessions")?.optJSONObject(0)?.optString("status").orEmpty()
     val then = if (keep != null) 2 else if (done != null) 1 else 0
 }
 
-/** What Claude is doing, in words, with a colour. */
+/** What it is doing, in words, with a colour. */
 private fun stateWords(s: String): Pair<String, Color> = when (s) {
     "working" -> "Working" to Color(0xFF1E7FE8)
     "ready" -> "Finished, waiting for you" to Color(0xFF2E9E44)
@@ -57,6 +57,7 @@ private fun stateWords(s: String): Pair<String, Color> = when (s) {
     "background" -> "Waiting for its background work" to Color(0xFF1E7FE8)
     "limit" -> "At a usage limit" to Color(0xFFE8831E)
     "asking" -> "Needs an answer from you" to Color(0xFFE8831E)
+    "unknown" -> "Waiting for an answer, perhaps" to Color(0xFF7A7F87)
     else -> "Running" to Color(0xFF7A7F87)
 }
 
@@ -65,7 +66,7 @@ private fun looksLikeClaude(s: SessionInfo) = listOf(s.program, s.title, s.name)
 private val PRESETS = listOf("Polish it" to DEFAULT_WORDS, "Test everything" to TEST_WORDS, "Just continue" to CONTINUE_WORDS)
 
 /**
- * Every Claude at a glance: what it is doing, the last thing it said, a box to answer it, and what should happen when it stops. The
+ * Every Claude and OpenCode at a glance: what it is doing, the last thing it said, a box to answer it, and what should happen when it stops. The
  * watching itself runs on the computer, not the phone, so it goes on when the phone disconnects.
  */
 @Composable
@@ -78,12 +79,17 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
     var items by remember { mutableStateOf<List<JSONObject>?>(null) }
     // Which sessions run Claude and how each is doing, from the computer (null: an older Ripple there, which doesn't say).
     var states by remember { mutableStateOf<Map<Int, String>?>(null) }
+    // Who runs where, and whether the computer tells this phone by itself (null: an older Ripple there, which can't).
+    var agents by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    var tellAll by remember { mutableStateOf<Boolean?>(null) }
     val said = remember { mutableStateMapOf<Int, List<String>>() }
     var busy by remember { mutableStateOf(setOf<Int>()) }
     var history by rememberSaveable { mutableStateOf(false) }
     fun takeList(obj: JSONObject) {
         val list = obj.optJSONArray("monitors") ?: JSONArray()
         items = (0 until list.length()).mapNotNull { list.optJSONObject(it) }.sortedByDescending { it.optLong("created") }
+        agents = obj.optJSONObject("agents")?.let { o -> o.keys().asSequence().mapNotNull { k -> k.toIntOrNull()?.let { it to o.optString(k) } }.toMap() }.orEmpty()
+        tellAll = if (obj.has("tell_all")) obj.optBoolean("tell_all") else null
         states = obj.optJSONObject("states")?.let { o -> o.keys().asSequence().mapNotNull { k -> k.toIntOrNull()?.let { it to o.optString(k) } }.toMap() }
     }
     suspend fun ask(o: JSONObject) = withContext(Dispatchers.IO) { link.ask(o) }
@@ -108,7 +114,7 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
     val live = list.filter { it.optString("status") in setOf("watching", "countdown", "running") }
     val watches = sessions.filter { states?.containsKey(it.id) ?: looksLikeClaude(it) }.map { s ->
         fun mine(what: String) = live.firstOrNull { it.optString("mode") == "claude" && only(it) == s.id && it.optString("action") == what }
-        Watch(s, states?.get(s.id).orEmpty(), mine("notify"), mine("nudge"))
+        Watch(s, agents[s.id] ?: "Claude", states?.get(s.id).orEmpty(), mine("notify"), mine("nudge"))
     }.sortedBy { listOf("asking", "ready", "limit", "typing").indexOf(it.state).let { i -> if (i < 0) 9 else i } }
     val simple = watches.flatMap { listOfNotNull(it.done?.optInt("id"), it.keep?.optInt("id")) }.toSet()
     val others = live.filter { it.optInt("id") !in simple }
@@ -140,12 +146,23 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        tellAll?.let { on -> Panel {
+            var shown by remember { mutableStateOf(on) }
+            LaunchedEffect(on) { shown = on }
+            fun set(v: Boolean) { if (!connected) return; shown = v; scope.launch { ask(JSONObject().put("op", "monitor_tell_all").put("on", v)).onFailure { shown = on; toast(friendlyError(it.message, computer)) }; refresh() } }
+            Row(Modifier.panelItem(0, 1).fillMaxWidth().clickable { set(!shown) }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(WonderIcons.Notifications, null, Modifier.size(22.dp), tint = if (shown) NOTIFY_TINT else p.secondaryText); Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) { Text("Tell me", style = MaterialTheme.typography.titleSmall); Text("When one finishes or needs an answer", style = MaterialTheme.typography.bodySmall, color = p.secondaryText) }
+                WonderSwitch(shown, { set(it) })
+            }
+            if (shown && !Store.alerts(context)) Text("Notifications from sessions are off in Ripple's settings on this phone, so nothing will be shown.", Modifier.padding(start = 14.dp, end = 14.dp, bottom = 12.dp), style = MaterialTheme.typography.bodySmall, color = p.danger)
+        } }
         if (watches.isEmpty()) {
             if (connected && items == null) LoadingStatus("Looking at the sessions on $computer…")
-            else EmptyState(if (connected) "Claude isn't running" else "Not connected", if (connected) "Start Claude in a session and it shows up here, with what it is doing and what it last said." else "Connect to $computer to see how Claude is doing.", icon = WonderIcons.Visibility)
+            else EmptyState(if (connected) "Nothing to watch yet" else "Not connected", if (connected) "Start Claude or OpenCode in a session and it shows up here, with what it is doing and what it last said." else "Connect to $computer to see how they are doing.", icon = WonderIcons.Visibility)
         }
         watches.forEach { w -> key(w.session.id) {
-            SessionCard(w, said[w.session.id].orEmpty(), connected, w.session.id in busy, onOpen = { onOpen(w.session.id) }, onThen = { choose(w, it) }, onType = { t, e, d -> type(w.session.id, t, e, d) },
+            SessionCard(w, said[w.session.id].orEmpty(), connected, w.session.id in busy, tellAll != null, onOpen = { onOpen(w.session.id) }, onThen = { choose(w, it) }, onType = { t, e, d -> type(w.session.id, t, e, d) },
                 onEdit = { body -> w.keep?.let { edit(it.optInt("id"), body) } })
         } }
         if (watches.isNotEmpty()) AllDonePanel(watches, computer, connected) { ids, action, command, words -> start(JSONObject().put("sessions", JSONArray(ids)).put("mode", "claude").put("condition", "all").put("action", action).put("command", command), words) }
@@ -166,9 +183,9 @@ fun RippleMonitorPane(link: Link, sessions: List<SessionInfo>, connected: Boolea
     }
 }
 
-/** One Claude: how it is doing, what it said, an answer, and what to do when it stops. */
+/** One of them: how it is doing, what it said, an answer, and what to do when it stops. */
 @Composable
-private fun SessionCard(w: Watch, said: List<String>, connected: Boolean, busy: Boolean, onOpen: () -> Unit, onThen: (Int) -> Unit, onType: (String, Boolean, () -> Unit) -> Unit, onEdit: (JSONObject) -> Unit) {
+private fun SessionCard(w: Watch, said: List<String>, connected: Boolean, busy: Boolean, tells: Boolean, onOpen: () -> Unit, onThen: (Int) -> Unit, onType: (String, Boolean, () -> Unit) -> Unit, onEdit: (JSONObject) -> Unit) {
     val p = wonderPalette()
     val (words, tint) = stateWords(w.state)
     var all by rememberSaveable { mutableStateOf(false) }
@@ -185,30 +202,38 @@ private fun SessionCard(w: Watch, said: List<String>, connected: Boolean, busy: 
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(w.session.name.ifBlank { "Session ${w.session.id}" }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(words, style = MaterialTheme.typography.bodyMedium, color = tint, maxLines = 1)
+                    Text("${w.who} · $words", style = MaterialTheme.typography.bodyMedium, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Icon(WonderIcons.ChevronRight, null, tint = p.secondaryText)
             }
             if (said.isNotEmpty()) Column(Modifier.padding(horizontal = 14.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(p.window.copy(alpha = .65f)).clickable { all = !all }.padding(horizontal = 11.dp, vertical = 9.dp).animateContentSize()) {
                 Text(said.takeLast(if (all) 40 else 4).joinToString("\n"), style = MaterialTheme.typography.bodySmall.copy(lineHeight = androidx.compose.ui.unit.TextUnit(17f, androidx.compose.ui.unit.TextUnitType.Sp)), color = p.text.copy(alpha = .86f))
             }
-            if (w.state == "asking") Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp).scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (w.state == "asking" || w.state == "unknown") Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp).scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text("Answer", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
-                for (k in listOf("1", "2", "3")) Chip(k, false, { onType(k, false) {} })
+                // Claude numbers its answers; OpenCode has them side by side.
+                if (w.who == "OpenCode") { Chip("◀", false, { onType("\u001b[D", false) {} }); Chip("▶", false, { onType("\u001b[C", false) {} }) }
+                else for (k in listOf("1", "2", "3")) Chip(k, false, { onType(k, false) {} })
                 Chip("Enter", false, { onType("\r", false) {} }); Chip("Esc", false, { onType("\u001b", false) {} })
             }
             else Row(Modifier.padding(start = 14.dp, end = 8.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Field(reply, { reply = it.take(4000) }, "Tell Claude something", Modifier.weight(1f), singleLine = false)
+                Field(reply, { reply = it.take(4000) }, "Tell ${w.who} something", Modifier.weight(1f), singleLine = false)
                 androidx.compose.material3.IconButton({ sending = true; onType(reply.trim(), true) { reply = ""; sending = false } }, enabled = connected && reply.isNotBlank() && !sending) {
                     Icon(SendIcon, "Send", tint = if (reply.isNotBlank()) p.accent else p.secondaryText.copy(alpha = .5f))
                 }
                 LaunchedEffect(sending) { if (sending) { delay(6000); sending = false } }
             }
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("When it stops", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
-                Segmented(listOf("Nothing", "Tell me", "Keep it going"), then) { if (connected && !busy) { then = it; onThen(it) } }
+                // With the computer telling about all of them, one switch is left to choose for each.
+                if (tells) Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable { if (connected && !busy) { then = if (then == 2) 0 else 2; onThen(then) } }, verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { Text("Keep it going", style = MaterialTheme.typography.titleSmall); if (then != 2) Text("Tells it to carry on whenever it stops", style = MaterialTheme.typography.bodySmall, color = p.secondaryText) }
+                    WonderSwitch(then == 2, { if (connected && !busy) { then = if (it) 2 else 0; onThen(then) } })
+                } else {
+                    Text("When it stops", style = MaterialTheme.typography.labelLarge, color = p.secondaryText)
+                    Segmented(listOf("Nothing", "Tell me", "Keep it going"), then) { if (connected && !busy) { then = it; onThen(it) } }
+                }
                 val keep = w.keep
-                if (then == 1) Text("You get one notification, then this turns itself off.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
+                if (then == 1 && !tells) Text("You get one notification, then this turns itself off.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
                 if (then == 2 && keep != null) {
                     val sent = keep.optInt("nudges"); val max = keep.optInt("max_nudges"); val paused = keep.optBoolean("paused")
                     Text(listOf(if (paused) "Paused" else w.label, if (max == 0) "told $sent times" else "told $sent of $max times").filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
@@ -246,12 +271,12 @@ private fun KeepSettings(keep: JSONObject, onEdit: (JSONObject) -> Unit) {
         Row(Modifier.scrollRow(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (h in listOf(0, 1, 3, 6, 12)) Chip(if (h == 0) "Any time" else "$h h", h == 0 && until == 0L, { save(JSONObject().put("until_hours", h)) })
         }
-        Field(phrase, { phrase = it.take(120) }, "Stop when Claude says (optional)", supporting = "Ask for these words in your message, like “ALL DONE”")
+        Field(phrase, { phrase = it.take(120) }, "Stop when it says (optional)", supporting = "Ask for these words in your message, like “ALL DONE”")
         Text("It waits at questions and usage limits, and stops when it is ignored three times.", style = MaterialTheme.typography.bodySmall, color = p.secondaryText)
     }
 }
 
-/** What to do once every Claude is finished. One tap; the ones that turn the computer off ask first. */
+/** What to do once all of them are finished. One tap; the ones that turn the computer off ask first. */
 @Composable
 private fun AllDonePanel(watches: List<Watch>, computer: String, connected: Boolean, onStart: (List<Int>, String, String, String) -> Unit) {
     val p = wonderPalette()
@@ -284,7 +309,7 @@ private fun AllDonePanel(watches: List<Watch>, computer: String, connected: Bool
         WonderDialog(onDismissRequest = { asking = null }, title = { Text(when (what) { "sleep" -> "Sleep when finished?"; "off" -> "Shut down when finished?"; else -> "Run when finished" }) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (what == "command") Field(command, { command = it }, "Command, like ./deploy.sh")
-                Text(when (what) { "sleep" -> "$computer goes to sleep"; "off" -> "$computer turns off. Programs that are still open are closed"; else -> "It runs on $computer" } + ". You get 30 seconds to cancel first, here or from the notification.\n\nClaude is judged from its screen, so now and then it may be wrong.", color = p.secondaryText)
+                Text(when (what) { "sleep" -> "$computer goes to sleep"; "off" -> "$computer turns off. Programs that are still open are closed"; else -> "It runs on $computer" } + ". You get 30 seconds to cancel first, here or from the notification.\n\nHow they are doing is read from their screens, so now and then it may be wrong.", color = p.secondaryText)
             } },
             confirmButton = { WButton(if (what == "command") "Set" else "Yes", { asking = null; go(what) }, kind = ButtonKind.Primary, enabled = what != "command" || command.isNotBlank()) },
             dismissButton = { WButton("Cancel", { asking = null }, kind = ButtonKind.Plain) })
@@ -314,7 +339,11 @@ private fun CommandPanel(computer: Computer, connected: Boolean, onStart: (Strin
     }
 }
 
-/** A light that breathes while Claude works. */
+@Composable
+private fun WonderSwitch(on: Boolean, onChange: (Boolean) -> Unit) = androidx.compose.material3.Switch(on, onChange,
+    colors = androidx.compose.material3.SwitchDefaults.colors(checkedTrackColor = if (wonderPalette().look == WonderLook.AQUA) Color(0xFF34C759) else wonderPalette().accent, checkedThumbColor = Color.White))
+
+/** A light that breathes while it works. */
 @Composable
 private fun Orb(tint: Color, working: Boolean) {
     val beat = if (working) androidx.compose.animation.core.rememberInfiniteTransition(label = "orb").animateFloat(0f, 1f, androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(1500)), label = "orb").value else 0f
@@ -354,7 +383,7 @@ private fun MonitorCard(item: JSONObject, computer: String, modifier: Modifier, 
         "cancelled" -> Triple("Stopped", p.secondaryText, WonderIcons.Close)
         else -> Triple(status.replaceFirstChar { it.uppercase() }, p.secondaryText, WonderIcons.Info)
     }
-    val what = (if (claude) "Claude in " + (names.ifEmpty { listOf("${subjects.length()} sessions") }.joinToString(", ")) else "Command " + (names.firstOrNull() ?: "")) +
+    val what = (if (claude) "Watching " + (names.ifEmpty { listOf("${subjects.length()} sessions") }.joinToString(", ")) else "Command " + (names.firstOrNull() ?: "")) +
         " → " + when (action) { "sleep" -> "sleep $computer"; "command" -> "run a command"; "nudge" -> "say “${item.optString("message").take(40)}…” (sent ${item.optInt("nudges")}${if (item.optInt("max_nudges") == 0) ", no limit" else " of ${item.optInt("max_nudges")} each"})"; else -> "notify" }
     Column(modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {

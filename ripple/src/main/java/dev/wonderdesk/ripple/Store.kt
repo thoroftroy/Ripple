@@ -105,6 +105,8 @@ object Store {
     fun showSessionTabs(c: Context) = prefs(c).getBoolean("show_tabs", true)
     fun setShowSessionTabs(c: Context, v: Boolean) = prefs(c).edit().putBoolean("show_tabs", v).apply()
     fun showUsage(c: Context) = prefs(c).getBoolean("show_usage", true)
+    fun fileSort(c: Context) = prefs(c).let { p -> (runCatching { FileSort.valueOf(p.getString("file_sort", "Name")!!) }.getOrDefault(FileSort.Name)) to p.getBoolean("file_sort_down", false) }
+    fun setFileSort(c: Context, by: FileSort, down: Boolean) = prefs(c).edit().putString("file_sort", by.name).putBoolean("file_sort_down", down).apply()
     fun setShowUsage(c: Context, v: Boolean) = prefs(c).edit().putBoolean("show_usage", v).apply()
     fun alerts(c: Context) = prefs(c).getBoolean("alerts", true)
     fun setAlerts(c: Context, v: Boolean) = prefs(c).edit().putBoolean("alerts", v).apply()

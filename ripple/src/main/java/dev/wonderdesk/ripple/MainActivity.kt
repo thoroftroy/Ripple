@@ -262,7 +262,8 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         }
     }
     val showUsage = remember { Store.showUsage(context) }
-    val usageState by rememberUsage(link, connected, showUsage)
+    var showStats by remember { mutableStateOf(false) }
+    val usageState by rememberUsage(link, connected, showUsage || showStats)
     var eco by remember(link) { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(link, connected) { if (connected) eco = withContext(Dispatchers.IO) { link.ecoState() } }
     val usage = usageState.usage
@@ -270,7 +271,6 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     val showFiles = remember { Store.showFiles(context) }
     val showTabs = remember { Store.showSessionTabs(context) }
     var clips by remember { mutableStateOf(false) }
-    var showStats by remember { mutableStateOf(false) }
     var confirmSleep by remember { mutableStateOf(false) }
     val subtitle = when (val s = state) {
         is LinkState.Connected -> s.via.replaceFirstChar { it.uppercase() }
@@ -305,7 +305,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
         actions = {
             ToolbarButton(WonderIcons.Add, "New session", { showNew = true }, enabled = connected)
             Box {
-                ToolbarButton(WonderIcons.Visibility, if (showMonitor) "Back to the terminal" else "How Claude is doing", { showMonitor = !showMonitor }, enabled = connected || showMonitor, tint = if (showMonitor) wonderPalette().accent else null)
+                ToolbarButton(WonderIcons.Visibility, if (showMonitor) "Back to the terminal" else "How Claude and OpenCode are doing", { showMonitor = !showMonitor }, enabled = connected || showMonitor, tint = if (showMonitor) wonderPalette().accent else null)
                 // How many are being watched.
                 if (watching > 0) Box(Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 4.dp).size(16.dp).clip(RoundedCornerShape(50)).background(Color(0xFF2E9E44)), contentAlignment = Alignment.Center) {
                     Text("$watching", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, lineHeight = 10.sp)
@@ -318,7 +318,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
             // The switch is in the tab row; without that row it is here.
             if (!showTabs && terminal != null) WonderMenuItem(if (terminal.pcSize.collectAsState().value) "Fit the terminal to this phone" else "Show the terminal at the computer's size", WonderIcons.Code) { terminal.usePcSize(!terminal.pcSize.value) } else null,
             info?.let { WonderMenuItem("End session", WonderIcons.Close, danger = true) { link.dismiss(it.id) } },
-            if (connected) WonderMenuItem("Computer usage", WonderIcons.Speed) { if (usage != null) showStats = true else toast(if (usageState.old) friendlyError("unknown request", link.computer.name) else "Reading the computer…") } else null,
+            if (connected) WonderMenuItem("Computer usage", WonderIcons.Speed) { showStats = true } else null,
             if (connected && Store.clipSync(context)) WonderMenuItem("Clipboard history", WonderIcons.ContentPaste) { clips = true } else null,
             if (connected) WonderMenuItem("Remote desktop (see and control the screen)", WonderIcons.Cast) { open(Screen.Desktop(fp)) } else null,
             WonderMenuItem("Notepads and folders (with Scribble)", WonderIcons.Notes) { open(Screen.Notepads(fp)) },
@@ -462,7 +462,7 @@ fun RemoteScreen(fp: String, startSession: Int, open: (Screen) -> Unit) {
     LaunchedEffect(resumedNow, connected) { if (resumedNow && connected) { delay(400); ClipSync.current(context)?.let { ClipSync.toComputer(context, link, it) } } }
     if (updating) ComputerUpdateDialog(link) { updating = false }
     if (clips) ClipHistoryDialog(link) { clips = false }
-    if (showStats) usage?.let { UsageDialog(link.computer.name, it) { showStats = false } }
+    if (showStats) UsageDialog(link.computer.name, usageState) { showStats = false }
     if (confirmSleep) SleepDialog(link.computer, onDismiss = { confirmSleep = false }) { every, forMinutes ->
         confirmSleep = false
         scope.launch {

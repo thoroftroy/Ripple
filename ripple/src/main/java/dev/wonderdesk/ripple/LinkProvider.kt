@@ -232,6 +232,13 @@ class LinkProvider : ContentProvider() {
                 r.optString("error").takeIf { it.isNotEmpty() }?.let { throw FileNotFoundException(it) }
                 Bundle().apply { putString("path", to) }
             }
+            // Many at once, whole folders too: started here, then asked about until it is finished.
+            "file_job", "file_job_state" -> {
+                val f = extras?.getString("fp") ?: return null
+                val o = if (method == "file_job") FileJobs.startRequest(context!!, f, extras.getString("kind")!!, extras.getStringArrayList("paths")!!.map { absPath(it) }, extras.getString("to")?.let { absPath(it) })
+                    else JSONObject().put("op", "file_job_state").put("job", extras.getInt("job")).put("stop", extras.getBoolean("stop"))
+                Bundle().apply { putString("reply", try { request(f, o).toString() } catch (e: Exception) { JSONObject().put("error", e.message ?: "Couldn't reach the computer").toString() }) }
+            }
             "stat" -> {
                 val f = extras?.getString("fp") ?: return null
                 val path = absPath(extras.getString("path") ?: return null)
